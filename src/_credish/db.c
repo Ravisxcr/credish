@@ -54,6 +54,7 @@ credish_store *store_open(const credish_config *cfg) {
     credish_store *store = calloc(1, sizeof(*store));
     if (!store) return NULL;
     store->config = *cfg;
+    store->aof_last_db = -1;
 
     for (int i = 0; i < CREDISH_DB_COUNT; i++) {
         store->dbs[i].id = i;
@@ -62,12 +63,18 @@ credish_store *store_open(const credish_config *cfg) {
     }
 
     credish_rwlock_init(&store->lock);
+    credish_mutex_init(&store->aof_lock);
+    credish_mutex_init(&store->sweep_lock);
 
-    /* Load persisted data */
-    if (cfg->persist_mode == PERSIST_AOF || cfg->persist_mode == PERSIST_HYBRID)
-        aof_load(store);
-    else if (cfg->persist_mode == PERSIST_RDB)
+    /* Load persisted data: hybrid loads RDB base snapshot first, then AOF deltas */
+    if (cfg->persist_mode == PERSIST_HYBRID) {
         rdb_load(store);
+        aof_load(store);
+    } else if (cfg->persist_mode == PERSIST_AOF) {
+        aof_load(store);
+    } else if (cfg->persist_mode == PERSIST_RDB) {
+        rdb_load(store);
+    }
 
     /* Open AOF for appending */
     if (cfg->persist_mode == PERSIST_AOF || cfg->persist_mode == PERSIST_HYBRID)
@@ -90,6 +97,7 @@ void store_close(credish_store *store) {
     if (store->config.persist_mode == PERSIST_RDB || store->config.persist_mode == PERSIST_HYBRID)
         rdb_save(store);
 
+    credish_mutex_lock(&store->aof_lock);
     if (store->aof_file) {
         fflush(store->aof_file);
         fclose(store->aof_file);
@@ -97,6 +105,7 @@ void store_close(credish_store *store) {
     }
     free(store->aof_write_buf);
     store->aof_write_buf = NULL;
+    credish_mutex_unlock(&store->aof_lock);
 
     for (int i = 0; i < CREDISH_DB_COUNT; i++) {
         dict_free(store->dbs[i].keys);
@@ -104,6 +113,8 @@ void store_close(credish_store *store) {
     }
 
     credish_rwlock_destroy(&store->lock);
+    credish_mutex_destroy(&store->aof_lock);
+    credish_mutex_destroy(&store->sweep_lock);
 
     free(store);
 }
@@ -126,7 +137,7 @@ int db_is_expired(credish_db *db, const char *key, int keylen) {
     if (dict_size(db->expires) == 0) return 0;
     sds tmp = sds_newlen(key, (size_t)keylen);
     if (!tmp) return 0;
-    dict_entry *e = dict_find(db->expires, tmp);
+    dict_entry *e = dict_find_ro(db->expires, tmp);
     sds_free(tmp);
     if (!e) return 0;
     int64_t deadline = *(int64_t *)e->v.val;
@@ -185,10 +196,12 @@ void db_set_expire(credish_db *db, const char *key, int keylen, int64_t deadline
 }
 
 int64_t db_get_expire(credish_db *db, const char *key, int keylen) {
+    if (dict_size(db->expires) == 0) return -1;
     sds tmp = sds_newlen(key, (size_t)keylen);
-    int64_t *p = dict_fetch_value(db->expires, tmp);
+    if (!tmp) return -1;
+    dict_entry *e = dict_find_ro(db->expires, tmp);
     sds_free(tmp);
-    return p ? *p : -1;
+    return e ? *(int64_t *)e->v.val : -1;
 }
 
 void db_remove_expire(credish_db *db, const char *key, int keylen) {
@@ -240,9 +253,8 @@ void db_purge_expired(credish_db *db) {
 /* AOF command append                                                  */
 /* ------------------------------------------------------------------ */
 
-void aof_append_len(credish_store *store, const char *cmd, int argc,
-                    const char **argv, const size_t *argv_lens) {
-    if (!store->aof_file) return;
+static void aof_write_record(credish_store *store, const char *cmd, int argc,
+                             const char **argv, const size_t *argv_lens) {
     /* RESP-like inline format: *N\r\n$len\r\ndata\r\n... */
     size_t cmdlen = strlen(cmd);
     size_t total = (size_t)snprintf(NULL, 0, "*%d\r\n", argc + 1);
@@ -270,8 +282,34 @@ void aof_append_len(credish_store *store, const char *cmd, int argc,
 
     fwrite(record, 1, (size_t)(p - record), store->aof_file);
     free(record);
+}
+
+void aof_log(credish_store *store, int db_id, const char *cmd, int argc,
+             const char **argv, const size_t *argv_lens) {
+    credish_mutex_lock(&store->aof_lock);
+    if (!store->aof_file) {
+        credish_mutex_unlock(&store->aof_lock);
+        return;
+    }
+
+    if (db_id >= 0 && db_id != store->aof_last_db) {
+        char db_buf[16];
+        int db_len = snprintf(db_buf, sizeof(db_buf), "%d", db_id);
+        const char *sel_argv[] = {db_buf};
+        size_t sel_lens[] = {(size_t)db_len};
+        aof_write_record(store, "SELECT", 1, sel_argv, sel_lens);
+        store->aof_last_db = db_id;
+    }
+
+    aof_write_record(store, cmd, argc, argv, argv_lens);
 
     if (store->config.aof_fsync == AOF_FSYNC_ALWAYS)
         fflush(store->aof_file);
+    credish_mutex_unlock(&store->aof_lock);
+}
+
+void aof_append_len(credish_store *store, const char *cmd, int argc,
+                    const char **argv, const size_t *argv_lens) {
+    aof_log(store, -1, cmd, argc, argv, argv_lens);
 }
 

@@ -2,11 +2,15 @@
 #include "db.h"
 #include "sds.h"
 #include "platform.h"
+#include "persistence/aof.h"
+#include "persistence/rdb.h"
 #include <time.h>
 #include <stdlib.h>
 #include <stdint.h>
 
-#define SWEEP_INTERVAL_MS  100   /* sweep every 100 ms                 */
+#define SWEEP_TICK_MS      10    /* wake granularity for fast shutdown */
+#define SWEEP_TICKS_PER_CYCLE 10 /* 10 * 10 ms = 100 ms per sweep      */
+#define FSYNC_TICKS_PER_SEC  100 /* 100 * 10 ms = 1 s per everysec     */
 #define SWEEP_SAMPLE_SIZE  20    /* keys to sample per db per cycle    */
 #define SWEEP_STOP_NUM     1     /* stop if < 25% of samples expired   */
 #define SWEEP_STOP_DEN     4
@@ -65,29 +69,66 @@ static void sweep_db(credish_db *db, unsigned int *seed) {
     }
 }
 
+static int is_sweep_running(credish_store *store) {
+    credish_mutex_lock(&store->sweep_lock);
+    int running = store->sweep_running;
+    credish_mutex_unlock(&store->sweep_lock);
+    return running;
+}
+
 static void *sweep_thread_fn(void *arg) {
     credish_store *store = (credish_store *)arg;
     unsigned int seed = (unsigned int)(uintptr_t)store ^ (unsigned int)time(NULL);
-    while (store->sweep_running) {
-        credish_sleep_ms(SWEEP_INTERVAL_MS);
-        credish_rwlock_wrlock(&store->lock);
-        for (int i = 0; i < CREDISH_DB_COUNT; i++)
-            sweep_db(&store->dbs[i], &seed);
-        credish_rwlock_wrunlock(&store->lock);
+    unsigned int ticks = 0;
+
+    while (is_sweep_running(store)) {
+        credish_sleep_ms(SWEEP_TICK_MS);
+        if (!is_sweep_running(store))
+            break;
+
+        ticks++;
+        if (ticks % SWEEP_TICKS_PER_CYCLE == 0) {
+            credish_rwlock_wrlock(&store->lock);
+            for (int i = 0; i < CREDISH_DB_COUNT; i++)
+                sweep_db(&store->dbs[i], &seed);
+
+            if (store->config.save_interval > 0 &&
+                (store->config.persist_mode == PERSIST_RDB ||
+                 store->config.persist_mode == PERSIST_HYBRID)) {
+                int64_t now_sec = (int64_t)time(NULL);
+                if (now_sec - store->last_save_time >= store->config.save_interval)
+                    rdb_save(store);
+            }
+            credish_rwlock_wrunlock(&store->lock);
+        }
+
+        if (ticks % FSYNC_TICKS_PER_SEC == 0 &&
+            store->config.aof_fsync == AOF_FSYNC_EVERYSEC) {
+            aof_fsync_bg(store);
+        }
     }
     return NULL;
 }
 
 void expire_sweep_start(credish_store *store) {
+    credish_mutex_lock(&store->sweep_lock);
     store->sweep_running = 1;
+    credish_mutex_unlock(&store->sweep_lock);
+
     store->sweep_thread_started =
         credish_thread_create(&store->sweep_thread, sweep_thread_fn, store) == 0;
-    if (!store->sweep_thread_started)
+    if (!store->sweep_thread_started) {
+        credish_mutex_lock(&store->sweep_lock);
         store->sweep_running = 0;
+        credish_mutex_unlock(&store->sweep_lock);
+    }
 }
 
 void expire_sweep_stop(credish_store *store) {
+    credish_mutex_lock(&store->sweep_lock);
     store->sweep_running = 0;
+    credish_mutex_unlock(&store->sweep_lock);
+
     if (store->sweep_thread_started) {
         credish_thread_join(store->sweep_thread);
         store->sweep_thread_started = 0;

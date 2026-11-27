@@ -166,32 +166,32 @@ class CredishClient:
     # Key / expiry
     # ------------------------------------------------------------------
 
-    def delete(self, *keys: str) -> int:
+    def delete(self, *keys: str | bytes) -> int:
         return _credish.delete(self._db, list(keys))
 
-    def exists(self, *keys: str) -> int:
+    def exists(self, *keys: str | bytes) -> int:
         return _credish.exists(self._db, list(keys))
 
-    def expire(self, key: str, seconds: int) -> bool:
+    def expire(self, key: str | bytes, seconds: int) -> bool:
         return _credish.expire(self._db, key, seconds)
 
-    def pexpire(self, key: str, milliseconds: int) -> bool:
+    def pexpire(self, key: str | bytes, milliseconds: int) -> bool:
         return _credish.pexpire(self._db, key, milliseconds)
 
-    def persist(self, key: str) -> bool:
+    def persist(self, key: str | bytes) -> bool:
         return _credish.persist(self._db, key)
 
-    def ttl(self, key: str) -> int:
+    def ttl(self, key: str | bytes) -> int:
         return _credish.ttl(self._db, key)
 
-    def pttl(self, key: str) -> int:
+    def pttl(self, key: str | bytes) -> int:
         return _credish.pttl(self._db, key)
 
-    def type(self, key: str) -> str:
+    def type(self, key: str | bytes) -> str:
         return _credish.type_(self._db, key)
 
     def keys(self, pattern: str = "*") -> list[str]:
-        return _credish.keys(self._db, pattern)
+        raise NotImplementedError("keys is not implemented yet")
 
     # ------------------------------------------------------------------
     # String
@@ -199,7 +199,7 @@ class CredishClient:
 
     def set(
         self,
-        key: str,
+        key: str | bytes,
         value: Any,
         ex: Optional[int] = None,
         px: Optional[int] = None,
@@ -232,12 +232,14 @@ class CredishClient:
                             nx=nx, xx=xx,
                             value_encoding=value_encoding)
 
-    def get(self, key: str, native: Optional[bool] = None) -> Any:
+    def get(self, key: str | bytes, native: Optional[bool] = None) -> Any:
         should_decode = self._decode_responses if native is None else native
-        value = _credish.get(self._db, key)
-        if value is None or not should_decode:
-            return value
-        encoding = _credish.get_encoding(self._db, key)
+        if not should_decode:
+            return _credish.get(self._db, key)
+        result = _credish.get(self._db, key, with_encoding=True)
+        if result is None:
+            return None
+        value, encoding = result
         if encoding == _ValueEncoding.JSON:
             return json.loads(value.decode("utf-8"))
         if encoding == _ValueEncoding.STR:
@@ -246,78 +248,77 @@ class CredishClient:
             return int(value)
         if encoding == _ValueEncoding.FLOAT:
             return float(value)
-        else:
-            return value
+        return value
 
-    def getset(self, key: str, value: Union[str, bytes]) -> Optional[bytes]:
-        return _credish.getset(self._db, key, value)
+    def getset(self, key: str | bytes, value: Union[str, bytes]) -> Optional[bytes]:
+        raise NotImplementedError("getset is not implemented yet")
 
-    def setnx(self, key: str, value: Union[str, bytes]) -> bool:
-        return _credish.setnx(self._db, key, value)
+    def setnx(self, key: str | bytes, value: Any) -> bool:
+        return bool(self.set(key, value, nx=True))
 
-    def setex(self, key: str, seconds: int, value: Union[str, bytes]) -> bool:
-        return _credish.setex(self._db, key, seconds, value)
+    def setex(self, key: str | bytes, seconds: int, value: Any) -> bool:
+        return bool(self.set(key, value, ex=seconds))
 
-    def psetex(self, key: str, milliseconds: int, value: Union[str, bytes]) -> bool:
-        return _credish.psetex(self._db, key, milliseconds, value)
+    def psetex(self, key: str | bytes, milliseconds: int, value: Any) -> bool:
+        return bool(self.set(key, value, px=milliseconds))
 
     def mset(self, mapping: dict[str, Any]) -> bool:
-        return _credish.mset(self._db, mapping)
+        raise NotImplementedError("mset is not implemented yet")
 
-    def mget(self, *keys: str) -> list[Optional[bytes]]:
-        return _credish.mget(self._db, list(keys))
+    def mget(self, *keys: str | bytes) -> list[Optional[bytes]]:
+        raise NotImplementedError("mget is not implemented yet")
 
-    def incr(self, key: str) -> int:
-        return _credish.incr(self._db, key)
+    def incr(self, key: str | bytes) -> int:
+        return self.incrby(key, 1)
 
-    def incrby(self, key: str, amount: int) -> int:
+    def incrby(self, key: str | bytes, amount: int) -> int:
         return _credish.incrby(self._db, key, amount)
 
-    def decr(self, key: str) -> int:
-        return _credish.decr(self._db, key)
+    def decr(self, key: str | bytes) -> int:
+        return self.incrby(key, -1)
 
-    def decrby(self, key: str, amount: int) -> int:
-        return _credish.decrby(self._db, key, amount)
+    def decrby(self, key: str | bytes, amount: int) -> int:
+        return self.incrby(key, -amount)
 
-    def append(self, key: str, value: Union[str, bytes]) -> int:
-        return _credish.append(self._db, key, value)
+    def append(self, key: str | bytes, value: Union[str, bytes]) -> int:
+        raise NotImplementedError("append is not implemented yet")
 
-    def strlen(self, key: str) -> int:
-        return _credish.strlen(self._db, key)
+    def strlen(self, key: str | bytes) -> int:
+        raise NotImplementedError("strlen is not implemented yet")
 
     # ------------------------------------------------------------------
     # List
     # ------------------------------------------------------------------
 
-    def lpush(self, key: str, *values: Any) -> int:
+    def lpush(self, key: str | bytes, *values: Any) -> int:
         return _credish.lpush(self._db, key, list(values))
 
-    def rpush(self, key: str, *values: Any) -> int:
+    def rpush(self, key: str | bytes, *values: Any) -> int:
         return _credish.rpush(self._db, key, list(values))
 
-    def lpop(self, key: str, count: Optional[int] = None) -> Any:
-        return _credish.lpop(self._db, key, count)
+    def lpop(self, key: str | bytes, count: Optional[int] = None) -> Any:
+        raise NotImplementedError("lpop is not implemented yet")
 
-    def rpop(self, key: str, count: Optional[int] = None) -> Any:
-        return _credish.rpop(self._db, key, count)
+    def rpop(self, key: str | bytes, count: Optional[int] = None) -> Any:
+        raise NotImplementedError("rpop is not implemented yet")
 
-    def lrange(self, key: str, start: int, stop: int) -> list[bytes]:
+    def lrange(self, key: str | bytes, start: int, stop: int) -> list[bytes]:
         return _credish.lrange(self._db, key, start, stop)
 
-    def llen(self, key: str) -> int:
+    def llen(self, key: str | bytes) -> int:
         return _credish.llen(self._db, key)
 
-    def lindex(self, key: str, index: int) -> Optional[bytes]:
-        return _credish.lindex(self._db, key, index)
+    def lindex(self, key: str | bytes, index: int) -> Optional[bytes]:
+        raise NotImplementedError("lindex is not implemented yet")
 
-    def lset(self, key: str, index: int, value: Any) -> bool:
-        return _credish.lset(self._db, key, index, value)
+    def lset(self, key: str | bytes, index: int, value: Any) -> bool:
+        raise NotImplementedError("lset is not implemented yet")
 
-    def lrem(self, key: str, count: int, value: Any) -> int:
-        return _credish.lrem(self._db, key, count, value)
+    def lrem(self, key: str | bytes, count: int, value: Any) -> int:
+        raise NotImplementedError("lrem is not implemented yet")
 
-    def ltrim(self, key: str, start: int, stop: int) -> bool:
-        return _credish.ltrim(self._db, key, start, stop)
+    def ltrim(self, key: str | bytes, start: int, stop: int) -> bool:
+        raise NotImplementedError("ltrim is not implemented yet")
 
     # ------------------------------------------------------------------
     # Hash
@@ -363,29 +364,29 @@ class CredishClient:
     # Set
     # ------------------------------------------------------------------
 
-    def sadd(self, key: str, *members: Any) -> int:
-        return _credish.sadd(self._db, key, list(members))
+    def sadd(self, key: str | bytes, *members: Any) -> int:
+        raise NotImplementedError("sadd is not implemented yet")
 
-    def srem(self, key: str, *members: Any) -> int:
-        return _credish.srem(self._db, key, list(members))
+    def srem(self, key: str | bytes, *members: Any) -> int:
+        raise NotImplementedError("srem is not implemented yet")
 
-    def smembers(self, key: str) -> set[bytes]:
-        return _credish.smembers(self._db, key)
+    def smembers(self, key: str | bytes) -> set[bytes]:
+        raise NotImplementedError("smembers is not implemented yet")
 
-    def sismember(self, key: str, member: Any) -> bool:
-        return _credish.sismember(self._db, key, member)
+    def sismember(self, key: str | bytes, member: Any) -> bool:
+        raise NotImplementedError("sismember is not implemented yet")
 
-    def scard(self, key: str) -> int:
-        return _credish.scard(self._db, key)
+    def scard(self, key: str | bytes) -> int:
+        raise NotImplementedError("scard is not implemented yet")
 
-    def sunion(self, *keys: str) -> set[bytes]:
-        return _credish.sunion(self._db, list(keys))
+    def sunion(self, *keys: str | bytes) -> set[bytes]:
+        raise NotImplementedError("sunion is not implemented yet")
 
-    def sinter(self, *keys: str) -> set[bytes]:
-        return _credish.sinter(self._db, list(keys))
+    def sinter(self, *keys: str | bytes) -> set[bytes]:
+        raise NotImplementedError("sinter is not implemented yet")
 
-    def sdiff(self, *keys: str) -> set[bytes]:
-        return _credish.sdiff(self._db, list(keys))
+    def sdiff(self, *keys: str | bytes) -> set[bytes]:
+        raise NotImplementedError("sdiff is not implemented yet")
 
     # ------------------------------------------------------------------
     # Sorted Set

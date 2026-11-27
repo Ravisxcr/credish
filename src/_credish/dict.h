@@ -60,6 +60,7 @@ void dict_free(dict *dictionary);
 int dict_add(dict *dictionary, void *key, void *val);
 int dict_replace(dict *dictionary, void *key, void *val);
 dict_entry *dict_find(dict *dictionary, const void *key);
+dict_entry *dict_find_ro(const dict *dictionary, const void *key);
 void *dict_fetch_value(dict *dictionary, const void *key);
 int dict_delete(dict *dictionary, const void *key);
 size_t dict_size(const dict *dictionary);

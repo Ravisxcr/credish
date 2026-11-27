@@ -111,6 +111,7 @@ static PyObject *py_flushdb(PyObject *self, PyObject *args)
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
     db_flush(database);
+    aof_log(store, database->id, "FLUSHDB", 0, NULL, NULL);
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
@@ -138,10 +139,13 @@ static PyObject *py_dbsize(PyObject *self, PyObject *args)
     if (!database)
         return PyLong_FromLong(0);
 
+    size_t size = 0;
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
     db_purge_expired(database);
-    size_t size = dict_size(database->keys);
+    size = dict_size(database->keys);
     credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
 
     return PyLong_FromSsize_t((Py_ssize_t)size);
 }
@@ -161,11 +165,11 @@ static PyObject *py_save(PyObject *self, PyObject *args)
         return NULL;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_rdlock(&store->lock);
+    credish_rwlock_wrlock(&store->lock);
 
     is_rdb_saved = rdb_save(store);
 
-    credish_rwlock_rdunlock(&store->lock);
+    credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
     return is_rdb_saved == 0 ? Py_True : Py_False;
@@ -216,7 +220,7 @@ static PyMethodDef credish_methods[] = {
     {"save", py_save, METH_VARARGS, NULL},
     {"bgsave", py_bgsave, METH_VARARGS, NULL},
     {"select", py_select, METH_VARARGS, NULL},
-    {"get", py_get, METH_VARARGS, NULL},
+    {"get", (PyCFunction)(void (*)(void))py_get, METH_VARARGS | METH_KEYWORDS, NULL},
     {"get_encoding", py_get_encoding, METH_VARARGS, NULL},
     {"set", (PyCFunction)(void (*)(void))py_set, METH_VARARGS | METH_KEYWORDS, NULL},
     {"delete", py_delete, METH_VARARGS, NULL},

@@ -166,6 +166,20 @@ static void dict_maybe_expand(dict *dictionary)
         dict_expand(dictionary, dictionary->ht[0].used * 2);
 }
 
+static void dict_maybe_shrink(dict *dictionary)
+{
+    if (dictionary->rehash_idx != -1 || dictionary->iterators)
+        return;
+    if (!dictionary->ht[0].buckets || dictionary->ht[0].size <= DICT_INITIAL_SIZE)
+        return;
+    if (dictionary->ht[0].used * 4 >= dictionary->ht[0].size)
+        return;
+    size_t target = dictionary->ht[0].used * 2;
+    size_t real = next_power(target < DICT_INITIAL_SIZE ? DICT_INITIAL_SIZE : target);
+    if (real < dictionary->ht[0].size)
+        dict_expand(dictionary, real);
+}
+
 /* ------------------------------------------------------------------ */
 /* Core operations                                                     */
 /* ------------------------------------------------------------------ */
@@ -193,6 +207,14 @@ dict_entry *dict_find(dict *dictionary, const void *key)
     dict_entry *entry = dict_find_raw(dictionary, key, 0);
     if (!entry && dictionary->rehash_idx != -1)
         entry = dict_find_raw(dictionary, key, 1);
+    return entry;
+}
+
+dict_entry *dict_find_ro(const dict *dictionary, const void *key)
+{
+    dict_entry *entry = dict_find_raw((dict *)dictionary, key, 0);
+    if (!entry && dictionary->rehash_idx != -1)
+        entry = dict_find_raw((dict *)dictionary, key, 1);
     return entry;
 }
 
@@ -261,6 +283,7 @@ int dict_delete(dict *dictionary, const void *key)
                     dictionary->type->val_free(curr_entry->v.val);
                 bufpool_free(curr_entry, sizeof(*curr_entry));
                 bucket_table->used--;
+                dict_maybe_shrink(dictionary);
                 return 0;
             }
             prev_entry = curr_entry;

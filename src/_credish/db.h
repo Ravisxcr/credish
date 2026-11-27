@@ -25,12 +25,15 @@ typedef struct credish_store {
     FILE   *aof_file;
     char   *aof_write_buf;
     int64_t aof_sequence;
+    int     aof_last_db;
+    credish_mutex_t aof_lock;
 
     /* RDB */
     int64_t last_save_time;  /* unix seconds */
 
     /* Active expiry sweep thread */
     credish_thread_t sweep_thread;
+    credish_mutex_t  sweep_lock;
     int       sweep_thread_started;
     int       sweep_running;
 } credish_store;
@@ -57,5 +60,7 @@ void           db_purge_expired(credish_db *db);
 /* AOF helpers (internal) */
 void aof_append_len(credish_store *store, const char *cmd, int argc,
                     const char **argv, const size_t *argv_lens);
+void aof_log(credish_store *store, int db_id, const char *cmd, int argc,
+             const char **argv, const size_t *argv_lens);
 
 #endif /* CREDISH_DB_H */

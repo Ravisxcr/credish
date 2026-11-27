@@ -99,14 +99,14 @@ PyObject *py_zadd(PyObject *self, PyObject *args, PyObject *kw) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
 
     Py_ssize_t n = PyDict_Size(mapping);
     if (n == 0) return PyLong_FromLong(0);
     sds *members = calloc((size_t)n, sizeof(sds));
     double *scores = calloc((size_t)n, sizeof(double));
-    int *applied = calloc((size_t)n, sizeof(int));
-    if (!members || !scores || !applied) {
-        free(members); free(scores); free(applied);
+    if (!members || !scores) {
+        free(members); free(scores);
         return PyErr_NoMemory();
     }
 
@@ -118,7 +118,7 @@ PyObject *py_zadd(PyObject *self, PyObject *args, PyObject *kw) {
         if (!member || !zset_score_from_py(mv, &score)) {
             if (member) sds_free(member);
             for (Py_ssize_t i = 0; i < count; i++) sds_free(members[i]);
-            free(members); free(scores); free(applied);
+            free(members); free(scores);
             return NULL;
         }
         members[count] = member;
@@ -127,47 +127,69 @@ PyObject *py_zadd(PyObject *self, PyObject *args, PyObject *kw) {
     }
 
     int result = 0;
+    int wrongtype = 0;
+    int oom = 0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup_write(db, key, keylen);
     if (!o) {
         o = obj_create_zset();
         if (o) db_set(db, key, keylen, o, store);
+        else oom = 1;
     } else if (o->type != OBJ_ZSET) {
-        credish_rwlock_wrunlock(&store->lock);
-        for (Py_ssize_t i = 0; i < count; i++) sds_free(members[i]);
-        free(members); free(scores); free(applied);
-        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-        return NULL;
+        wrongtype = 1;
     }
-    if (!o) {
-        credish_rwlock_wrunlock(&store->lock);
-        for (Py_ssize_t i = 0; i < count; i++) sds_free(members[i]);
-        free(members); free(scores); free(applied);
-        return PyErr_NoMemory();
-    }
-    zset *zs = (zset *)o->ptr;
-    for (Py_ssize_t i = 0; i < count; i++) {
-        int added = 0, changed = 0;
-        if (zset_add(zs, members[i], scores[i], nx, xx, gt, lt, &added, &changed)) {
-            applied[i] = added || changed;
-            result += ch ? (added || changed) : added;
+    if (!wrongtype && !oom) {
+        zset *zs = (zset *)o->ptr;
+        for (Py_ssize_t i = 0; i < count; i++) {
+            int added = 0, changed = 0;
+            if (zset_add(zs, members[i], scores[i], nx, xx, gt, lt, &added, &changed)) {
+                if (added || changed) {
+                    char scorebuf[64];
+                    int scorelen = snprintf(scorebuf, sizeof(scorebuf), "%.17g", scores[i]);
+                    const char *aof_argv[] = { key, scorebuf, members[i] };
+                    size_t aof_lens[] = { (size_t)keylen, (size_t)scorelen, SDS_LEN(members[i]) };
+                    aof_log(store, db->id, "ZADD", 3, aof_argv, aof_lens);
+                }
+                result += ch ? (added || changed) : added;
+            }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
 
-    for (Py_ssize_t i = 0; i < count; i++) {
-        if (applied[i]) {
-            char scorebuf[64];
-            int scorelen = snprintf(scorebuf, sizeof(scorebuf), "%.17g", scores[i]);
-            const char *aof_argv[] = { key, scorebuf, members[i] };
-            size_t aof_lens[] = { (size_t)keylen, (size_t)scorelen, SDS_LEN(members[i]) };
-            aof_append_len(store, "ZADD", 3, aof_argv, aof_lens);
-        }
-        sds_free(members[i]);
+    for (Py_ssize_t i = 0; i < count; i++) sds_free(members[i]);
+    free(members); free(scores);
+
+    if (wrongtype) {
+        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+        return NULL;
     }
-    free(members); free(scores); free(applied);
+    if (oom) return PyErr_NoMemory();
     return PyLong_FromLong(result);
+}
+
+static PyObject *zset_build_py_list(sds *members, double *scores, Py_ssize_t count, int withscores) {
+    PyObject *result = PyList_New(count);
+    if (!result) {
+        for (Py_ssize_t i = 0; i < count; i++) sds_free(members[i]);
+        free(members); free(scores);
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < count; i++) {
+        PyObject *item = zset_py_member_score(members[i], scores[i], withscores);
+        sds_free(members[i]);
+        if (!item) {
+            for (Py_ssize_t j = i + 1; j < count; j++) sds_free(members[j]);
+            free(members); free(scores);
+            Py_DECREF(result);
+            return NULL;
+        }
+        PyList_SET_ITEM(result, i, item);
+    }
+    free(members); free(scores);
+    return result;
 }
 
 static PyObject *py_zrange_common(PyObject *self, PyObject *args, PyObject *kw, int reverse) {
@@ -181,45 +203,68 @@ static PyObject *py_zrange_common(PyObject *self, PyObject *args, PyObject *kw, 
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
 
+    sds *out_members = NULL;
+    double *out_scores = NULL;
+    Py_ssize_t count = 0;
+    int wrongtype = 0;
+    int oom = 0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup(db, key, keylen);
-    if (!o) {
-        credish_rwlock_wrunlock(&store->lock);
-        return PyList_New(0);
-    }
-    if (o->type != OBJ_ZSET) {
-        credish_rwlock_wrunlock(&store->lock);
-        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-        return NULL;
-    }
-    zset *zs = (zset *)o->ptr;
-    long len = (long)zs->zsl->length;
-    if (start < 0) start = (int)(len + start);
-    if (stop < 0) stop = (int)(len + stop);
-    if (start < 0) start = 0;
-    if (stop >= len) stop = (int)len - 1;
-    PyObject *result = PyList_New(0);
-    if (result && start <= stop && len > 0) {
-        if (!reverse) {
-            zskiplist_node *x = zsl_get_element_by_rank(zs->zsl, (unsigned long)start + 1);
-            for (int i = start; x && i <= stop; i++, x = x->level[0].forward) {
-                PyObject *item = zset_py_member_score(x->member, x->score, withscores);
-                if (!item || PyList_Append(result, item) < 0) { Py_XDECREF(item); Py_DECREF(result); result = NULL; break; }
-                Py_DECREF(item);
-            }
+    if (o) {
+        if (o->type != OBJ_ZSET) {
+            wrongtype = 1;
         } else {
-            zskiplist_node *x = zsl_get_element_by_rank(zs->zsl, (unsigned long)(len - start));
-            for (int i = start; x && i <= stop; i++, x = x->backward) {
-                PyObject *item = zset_py_member_score(x->member, x->score, withscores);
-                if (!item || PyList_Append(result, item) < 0) { Py_XDECREF(item); Py_DECREF(result); result = NULL; break; }
-                Py_DECREF(item);
+            zset *zs = (zset *)o->ptr;
+            long len = (long)zs->zsl->length;
+            if (start < 0) start = (int)(len + start);
+            if (stop < 0) stop = (int)(len + stop);
+            if (start < 0) start = 0;
+            if (stop >= len) stop = (int)len - 1;
+            if (start <= stop && len > 0) {
+                Py_ssize_t cap = (Py_ssize_t)(stop - start + 1);
+                out_members = calloc((size_t)cap, sizeof(sds));
+                out_scores = calloc((size_t)cap, sizeof(double));
+                if (!out_members || !out_scores) {
+                    oom = 1;
+                } else if (!reverse) {
+                    zskiplist_node *x = zsl_get_element_by_rank(zs->zsl, (unsigned long)start + 1);
+                    for (int i = start; x && i <= stop; i++, x = x->level[0].forward) {
+                        sds dup = sds_dup(x->member);
+                        if (!dup) { oom = 1; break; }
+                        out_members[count] = dup;
+                        out_scores[count] = x->score;
+                        count++;
+                    }
+                } else {
+                    zskiplist_node *x = zsl_get_element_by_rank(zs->zsl, (unsigned long)(len - start));
+                    for (int i = start; x && i <= stop; i++, x = x->backward) {
+                        sds dup = sds_dup(x->member);
+                        if (!dup) { oom = 1; break; }
+                        out_members[count] = dup;
+                        out_scores[count] = x->score;
+                        count++;
+                    }
+                }
             }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
-    return result;
+    Py_END_ALLOW_THREADS
+
+    if (wrongtype || oom) {
+        for (Py_ssize_t i = 0; i < count; i++) sds_free(out_members[i]);
+        free(out_members); free(out_scores);
+        if (wrongtype) {
+            PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+            return NULL;
+        }
+        return PyErr_NoMemory();
+    }
+    return zset_build_py_list(out_members, out_scores, count, withscores);
 }
 
 PyObject *py_zrange(PyObject *self, PyObject *args, PyObject *kw) {
@@ -237,35 +282,40 @@ static PyObject *py_zrank_common(PyObject *self, PyObject *args, int reverse) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
     sds member = pyobj_to_sds(member_obj);
     if (!member) return NULL;
 
+    int found = 0;
+    int wrongtype = 0;
+    unsigned long rank_val = 0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup(db, key, keylen);
-    PyObject *result = Py_None;
-    Py_INCREF(result);
     if (o) {
         if (o->type != OBJ_ZSET) {
-            credish_rwlock_wrunlock(&store->lock);
-            sds_free(member);
-            Py_DECREF(result);
-            PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-            return NULL;
-        }
-        zset *zs = (zset *)o->ptr;
-        double *score = dict_fetch_value(zs->dict, member);
-        if (score) {
-            unsigned long rank = zsl_get_rank(zs->zsl, *score, member);
-            Py_DECREF(result);
-            result = reverse
-                ? PyLong_FromUnsignedLong(zs->zsl->length - rank)
-                : PyLong_FromUnsignedLong(rank - 1);
+            wrongtype = 1;
+        } else {
+            zset *zs = (zset *)o->ptr;
+            double *score = dict_fetch_value(zs->dict, member);
+            if (score) {
+                unsigned long rank = zsl_get_rank(zs->zsl, *score, member);
+                rank_val = reverse ? (zs->zsl->length - rank) : (rank - 1);
+                found = 1;
+            }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
+
     sds_free(member);
-    return result;
+    if (wrongtype) {
+        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+        return NULL;
+    }
+    if (!found) Py_RETURN_NONE;
+    return PyLong_FromUnsignedLong(rank_val);
 }
 
 PyObject *py_zrank(PyObject *self, PyObject *args) {
@@ -283,31 +333,38 @@ PyObject *py_zscore(PyObject *self, PyObject *args) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
     sds member = pyobj_to_sds(member_obj);
     if (!member) return NULL;
 
+    int found = 0;
+    int wrongtype = 0;
+    double score_val = 0.0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup(db, key, keylen);
-    PyObject *result = Py_None;
-    Py_INCREF(result);
     if (o) {
         if (o->type != OBJ_ZSET) {
-            credish_rwlock_wrunlock(&store->lock);
-            sds_free(member);
-            Py_DECREF(result);
-            PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-            return NULL;
-        }
-        double *score = dict_fetch_value(((zset *)o->ptr)->dict, member);
-        if (score) {
-            Py_DECREF(result);
-            result = PyFloat_FromDouble(*score);
+            wrongtype = 1;
+        } else {
+            double *score = dict_fetch_value(((zset *)o->ptr)->dict, member);
+            if (score) {
+                score_val = *score;
+                found = 1;
+            }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
+
     sds_free(member);
-    return result;
+    if (wrongtype) {
+        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+        return NULL;
+    }
+    if (!found) Py_RETURN_NONE;
+    return PyFloat_FromDouble(score_val);
 }
 
 PyObject *py_zrem(PyObject *self, PyObject *args) {
@@ -318,52 +375,52 @@ PyObject *py_zrem(PyObject *self, PyObject *args) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
 
     Py_ssize_t n = PyList_GET_SIZE(members_list);
-    sds *members = calloc((size_t)n, sizeof(sds));
-    int *removed_flags = calloc((size_t)n, sizeof(int));
-    if ((n > 0) && (!members || !removed_flags)) {
-        free(members); free(removed_flags);
+    sds *members = n > 0 ? calloc((size_t)n, sizeof(sds)) : NULL;
+    if (n > 0 && !members)
         return PyErr_NoMemory();
-    }
     for (Py_ssize_t i = 0; i < n; i++) {
         members[i] = pyobj_to_sds(PyList_GET_ITEM(members_list, i));
         if (!members[i]) {
             for (Py_ssize_t j = 0; j < i; j++) sds_free(members[j]);
-            free(members); free(removed_flags);
+            free(members);
             return NULL;
         }
     }
 
     int removed = 0;
+    int wrongtype = 0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup_write(db, key, keylen);
     if (o) {
         if (o->type != OBJ_ZSET) {
-            credish_rwlock_wrunlock(&store->lock);
-            for (Py_ssize_t i = 0; i < n; i++) sds_free(members[i]);
-            free(members); free(removed_flags);
-            PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-            return NULL;
-        }
-        zset *zs = (zset *)o->ptr;
-        for (Py_ssize_t i = 0; i < n; i++) {
-            removed_flags[i] = zset_delete_member(zs, members[i]);
-            removed += removed_flags[i];
+            wrongtype = 1;
+        } else {
+            zset *zs = (zset *)o->ptr;
+            for (Py_ssize_t i = 0; i < n; i++) {
+                if (zset_delete_member(zs, members[i])) {
+                    removed++;
+                    const char *aof_argv[] = { key, members[i] };
+                    size_t aof_lens[] = { (size_t)keylen, SDS_LEN(members[i]) };
+                    aof_log(store, db->id, "ZREM", 2, aof_argv, aof_lens);
+                }
+            }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
 
-    for (Py_ssize_t i = 0; i < n; i++) {
-        if (removed_flags[i]) {
-            const char *aof_argv[] = { key, members[i] };
-            size_t aof_lens[] = { (size_t)keylen, SDS_LEN(members[i]) };
-            aof_append_len(store, "ZREM", 2, aof_argv, aof_lens);
-        }
-        sds_free(members[i]);
+    for (Py_ssize_t i = 0; i < n; i++) sds_free(members[i]);
+    free(members);
+
+    if (wrongtype) {
+        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+        return NULL;
     }
-    free(members); free(removed_flags);
     return PyLong_FromLong(removed);
 }
 
@@ -374,19 +431,27 @@ PyObject *py_zcard(PyObject *self, PyObject *args) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
-    credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
-    credishObject *o = db_lookup(db, key, keylen);
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
+
     size_t sz = 0;
+    int wrongtype = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    credish_rwlock_wrlock(&store->lock);
+    credishObject *o = db_lookup(db, key, keylen);
     if (o) {
-        if (o->type != OBJ_ZSET) {
-            credish_rwlock_wrunlock(&store->lock);
-            PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-            return NULL;
-        }
-        sz = ((zset *)o->ptr)->zsl->length;
+        if (o->type != OBJ_ZSET)
+            wrongtype = 1;
+        else
+            sz = ((zset *)o->ptr)->zsl->length;
     }
     credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
+
+    if (wrongtype) {
+        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+        return NULL;
+    }
     return PyLong_FromSsize_t((Py_ssize_t)sz);
 }
 
@@ -404,32 +469,56 @@ PyObject *py_zrangebyscore(PyObject *self, PyObject *args, PyObject *kw) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
 
+    sds *out_members = NULL;
+    double *out_scores = NULL;
+    Py_ssize_t count = 0;
+    int wrongtype = 0;
+    int oom = 0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup(db, key, keylen);
-    if (!o) {
-        credish_rwlock_wrunlock(&store->lock);
-        return PyList_New(0);
-    }
-    if (o->type != OBJ_ZSET) {
-        credish_rwlock_wrunlock(&store->lock);
-        PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
-        return NULL;
-    }
-    PyObject *result = PyList_New(0);
-    if (result && min_score <= max_score) {
-        zskiplist_node *x = ((zset *)o->ptr)->zsl->header->level[0].forward;
-        while (x && x->score < min_score) x = x->level[0].forward;
-        while (x && x->score <= max_score) {
-            PyObject *item = zset_py_member_score(x->member, x->score, withscores);
-            if (!item || PyList_Append(result, item) < 0) { Py_XDECREF(item); Py_DECREF(result); result = NULL; break; }
-            Py_DECREF(item);
-            x = x->level[0].forward;
+    if (o) {
+        if (o->type != OBJ_ZSET) {
+            wrongtype = 1;
+        } else if (min_score <= max_score) {
+            zskiplist *zsl = ((zset *)o->ptr)->zsl;
+            Py_ssize_t cap = (Py_ssize_t)zsl->length;
+            if (cap > 0) {
+                out_members = calloc((size_t)cap, sizeof(sds));
+                out_scores = calloc((size_t)cap, sizeof(double));
+                if (!out_members || !out_scores) {
+                    oom = 1;
+                } else {
+                    zskiplist_node *x = zsl->header->level[0].forward;
+                    while (x && x->score < min_score) x = x->level[0].forward;
+                    while (x && x->score <= max_score) {
+                        sds dup = sds_dup(x->member);
+                        if (!dup) { oom = 1; break; }
+                        out_members[count] = dup;
+                        out_scores[count] = x->score;
+                        count++;
+                        x = x->level[0].forward;
+                    }
+                }
+            }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
-    return result;
+    Py_END_ALLOW_THREADS
+
+    if (wrongtype || oom) {
+        for (Py_ssize_t i = 0; i < count; i++) sds_free(out_members[i]);
+        free(out_members); free(out_scores);
+        if (wrongtype) {
+            PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
+            return NULL;
+        }
+        return PyErr_NoMemory();
+    }
+    return zset_build_py_list(out_members, out_scores, count, withscores);
 }
 
 PyObject *py_zincrby(PyObject *self, PyObject *args) {
@@ -441,46 +530,54 @@ PyObject *py_zincrby(PyObject *self, PyObject *args) {
     credish_store *store = credish_get_store(handle); if (!store) return NULL;
     char *key; int keylen;
     if (!decode_key(key_obj, &key, &keylen)) return NULL;
+    credish_db *db = credish_get_db(handle, store); if (!db) return NULL;
     sds member = pyobj_to_sds(member_obj);
     if (!member) return NULL;
 
-    double new_score;
+    double new_score = 0.0;
+    int wrongtype = 0;
+    int oom = 0;
+    int bad_float = 0;
+
+    Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-    credish_db *db = credish_get_db(handle, store);
     credishObject *o = db_lookup_write(db, key, keylen);
     if (!o) {
         o = obj_create_zset();
         if (o) db_set(db, key, keylen, o, store);
+        else oom = 1;
     } else if (o->type != OBJ_ZSET) {
-        credish_rwlock_wrunlock(&store->lock);
-        sds_free(member);
+        wrongtype = 1;
+    }
+    if (!wrongtype && !oom) {
+        zset *zs = (zset *)o->ptr;
+        double *oldp = dict_fetch_value(zs->dict, member);
+        new_score = (oldp ? *oldp : 0.0) + amount;
+        if (isnan(new_score)) {
+            bad_float = 1;
+        } else {
+            int added = 0, changed = 0;
+            zset_add(zs, member, new_score, 0, 0, 0, 0, &added, &changed);
+            char scorebuf[64];
+            int scorelen = snprintf(scorebuf, sizeof(scorebuf), "%.17g", new_score);
+            const char *aof_argv[] = { key, scorebuf, member };
+            size_t aof_lens[] = { (size_t)keylen, (size_t)scorelen, SDS_LEN(member) };
+            aof_log(store, db->id, "ZADD", 3, aof_argv, aof_lens);
+        }
+    }
+    credish_rwlock_wrunlock(&store->lock);
+    Py_END_ALLOW_THREADS
+
+    sds_free(member);
+    if (wrongtype) {
         PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
         return NULL;
     }
-    if (!o) {
-        credish_rwlock_wrunlock(&store->lock);
-        sds_free(member);
-        return PyErr_NoMemory();
-    }
-    zset *zs = (zset *)o->ptr;
-    double *oldp = dict_fetch_value(zs->dict, member);
-    new_score = (oldp ? *oldp : 0.0) + amount;
-    if (isnan(new_score)) {
-        credish_rwlock_wrunlock(&store->lock);
-        sds_free(member);
+    if (oom) return PyErr_NoMemory();
+    if (bad_float) {
         PyErr_SetString(PyExc_ValueError, "score is not a valid float");
         return NULL;
     }
-    int added = 0, changed = 0;
-    zset_add(zs, member, new_score, 0, 0, 0, 0, &added, &changed);
-    credish_rwlock_wrunlock(&store->lock);
-
-    char scorebuf[64];
-    int scorelen = snprintf(scorebuf, sizeof(scorebuf), "%.17g", new_score);
-    const char *aof_argv[] = { key, scorebuf, member };
-    size_t aof_lens[] = { (size_t)keylen, (size_t)scorelen, SDS_LEN(member) };
-    aof_append_len(store, "ZADD", 3, aof_argv, aof_lens);
-    sds_free(member);
     return PyFloat_FromDouble(new_score);
 }
 
