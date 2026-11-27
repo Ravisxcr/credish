@@ -12,8 +12,8 @@
 // dict_type for key space: SDS keys, credishObject* values     
 
 
-static void obj_val_free(void *v) { 
-    obj_free((credishObject *)v); 
+static void obj_val_free(void *value_ptr) {
+    obj_free((credishObject *)value_ptr);
 }
 
 static dict_type keyspace_type = {
@@ -26,14 +26,14 @@ static dict_type keyspace_type = {
 };
 
 /* dict_type for expires: SDS keys, int64_t* values */
-static void expires_val_free(void *v) { 
-    free(v); 
+static void expires_val_free(void *value_ptr) {
+    free(value_ptr);
 }
 
-static void *expires_val_dup(void *v) {
-    int64_t *p = malloc(sizeof(int64_t));
-    if (p) *p = *(int64_t *)v;
-    return p;
+static void *expires_val_dup(void *value_ptr) {
+    int64_t *copy = malloc(sizeof(int64_t));
+    if (copy) *copy = *(int64_t *)value_ptr;
+    return copy;
 }
 
 static dict_type expires_type = {
@@ -46,20 +46,20 @@ static dict_type expires_type = {
 };
 
 
-// Store lifecycle                                      
+// Store lifecycle
 
 
-credish_store *store_open(const credish_config *cfg) {
+credish_store *store_open(const credish_config *config) {
 
     credish_store *store = calloc(1, sizeof(*store));
     if (!store) return NULL;
-    store->config = *cfg;
+    store->config = *config;
     store->aof_last_db = -1;
 
-    for (int i = 0; i < CREDISH_DB_COUNT; i++) {
-        store->dbs[i].id = i;
-        store->dbs[i].keys = dict_create(&keyspace_type);
-        store->dbs[i].expires = dict_create(&expires_type);
+    for (int db_index = 0; db_index < CREDISH_DB_COUNT; db_index++) {
+        store->dbs[db_index].id = db_index;
+        store->dbs[db_index].keys = dict_create(&keyspace_type);
+        store->dbs[db_index].expires = dict_create(&expires_type);
     }
 
     credish_rwlock_init(&store->lock);
@@ -67,17 +67,17 @@ credish_store *store_open(const credish_config *cfg) {
     credish_mutex_init(&store->sweep_lock);
 
     /* Load persisted data: hybrid loads RDB base snapshot first, then AOF deltas */
-    if (cfg->persist_mode == PERSIST_HYBRID) {
+    if (config->persist_mode == PERSIST_HYBRID) {
         rdb_load(store);
         aof_load(store);
-    } else if (cfg->persist_mode == PERSIST_AOF) {
+    } else if (config->persist_mode == PERSIST_AOF) {
         aof_load(store);
-    } else if (cfg->persist_mode == PERSIST_RDB) {
+    } else if (config->persist_mode == PERSIST_RDB) {
         rdb_load(store);
     }
 
     /* Open AOF for appending */
-    if (cfg->persist_mode == PERSIST_AOF || cfg->persist_mode == PERSIST_HYBRID)
+    if (config->persist_mode == PERSIST_AOF || config->persist_mode == PERSIST_HYBRID)
         aof_open(store);
 
     /* Start active expiry sweep */
@@ -107,9 +107,9 @@ void store_close(credish_store *store) {
     store->aof_write_buf = NULL;
     credish_mutex_unlock(&store->aof_lock);
 
-    for (int i = 0; i < CREDISH_DB_COUNT; i++) {
-        dict_free(store->dbs[i].keys);
-        dict_free(store->dbs[i].expires);
+    for (int db_index = 0; db_index < CREDISH_DB_COUNT; db_index++) {
+        dict_free(store->dbs[db_index].keys);
+        dict_free(store->dbs[db_index].expires);
     }
 
     credish_rwlock_destroy(&store->lock);
@@ -133,120 +133,120 @@ static int64_t now_ms(void) {
 }
 
 
-int db_is_expired(credish_db *db, const char *key, int keylen) {
-    if (dict_size(db->expires) == 0) return 0;
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    if (!tmp) return 0;
-    dict_entry *e = dict_find_ro(db->expires, tmp);
-    sds_free(tmp);
-    if (!e) return 0;
-    int64_t deadline = *(int64_t *)e->v.val;
-    return now_ms() >= deadline;
+int db_is_expired(credish_db *database, const char *key, int key_len) {
+    if (dict_size(database->expires) == 0) return 0;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    if (!key_sds) return 0;
+    dict_entry *expire_entry = dict_find_ro(database->expires, key_sds);
+    sds_free(key_sds);
+    if (!expire_entry) return 0;
+    int64_t deadline_ms = *(int64_t *)expire_entry->v.val;
+    return now_ms() >= deadline_ms;
 }
 
 /* Lazy expiry: delete if past deadline; returns 1 if expired */
-static int lazy_expire(credish_db *db, const char *key, int keylen) {
-    if (!db_is_expired(db, key, keylen)) return 0;
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    if (!tmp) return 1;
-    dict_delete(db->keys, tmp);
-    dict_delete(db->expires, tmp);
-    sds_free(tmp);
+static int lazy_expire(credish_db *database, const char *key, int key_len) {
+    if (!db_is_expired(database, key, key_len)) return 0;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    if (!key_sds) return 1;
+    dict_delete(database->keys, key_sds);
+    dict_delete(database->expires, key_sds);
+    sds_free(key_sds);
     return 1;
 }
 
-credishObject *db_lookup(credish_db *db, const char *key, int keylen) {
-    if (lazy_expire(db, key, keylen)) return NULL;
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    if (!tmp) return NULL;
-    credishObject *o = dict_fetch_value(db->keys, tmp);
-    if (!o && dict_size(db->expires) > 0)
-        dict_delete(db->expires, tmp);
-    sds_free(tmp);
-    return o;
+credishObject *db_lookup(credish_db *database, const char *key, int key_len) {
+    if (lazy_expire(database, key, key_len)) return NULL;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    if (!key_sds) return NULL;
+    credishObject *stored_obj = dict_fetch_value(database->keys, key_sds);
+    if (!stored_obj && dict_size(database->expires) > 0)
+        dict_delete(database->expires, key_sds);
+    sds_free(key_sds);
+    return stored_obj;
 }
 
 /* Same as db_lookup but signals "for write" intent (no semantic diff now) */
-credishObject *db_lookup_write(credish_db *db, const char *key, int keylen) {
-    return db_lookup(db, key, keylen);
+credishObject *db_lookup_write(credish_db *database, const char *key, int key_len) {
+    return db_lookup(database, key, key_len);
 }
 
-int db_set(credish_db *db, const char *key, int keylen,
-           credishObject *val, credish_store *store) {
+int db_set(credish_db *database, const char *key, int key_len,
+           credishObject *value, credish_store *store) {
     (void)store;
-    sds k = sds_newlen(key, (size_t)keylen);
-    int rc = dict_replace(db->keys, k, val);
-    sds_free(k);
-    return rc;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    int replace_status = dict_replace(database->keys, key_sds, value);
+    sds_free(key_sds);
+    return replace_status;
 }
 
-int db_del(credish_db *db, const char *key, int keylen, credish_store *store) {
+int db_del(credish_db *database, const char *key, int key_len, credish_store *store) {
     (void)store;
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    int rc  = dict_delete(db->keys, tmp);
-    dict_delete(db->expires, tmp);
-    sds_free(tmp);
-    return rc == 0 ? 1 : 0;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    int delete_status = dict_delete(database->keys, key_sds);
+    dict_delete(database->expires, key_sds);
+    sds_free(key_sds);
+    return delete_status == 0 ? 1 : 0;
 }
 
-void db_set_expire(credish_db *db, const char *key, int keylen, int64_t deadline_ms) {
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    dict_replace(db->expires, tmp, &deadline_ms);
-    sds_free(tmp);
+void db_set_expire(credish_db *database, const char *key, int key_len, int64_t deadline_ms) {
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    dict_replace(database->expires, key_sds, &deadline_ms);
+    sds_free(key_sds);
 }
 
-int64_t db_get_expire(credish_db *db, const char *key, int keylen) {
-    if (dict_size(db->expires) == 0) return -1;
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    if (!tmp) return -1;
-    dict_entry *e = dict_find_ro(db->expires, tmp);
-    sds_free(tmp);
-    return e ? *(int64_t *)e->v.val : -1;
+int64_t db_get_expire(credish_db *database, const char *key, int key_len) {
+    if (dict_size(database->expires) == 0) return -1;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    if (!key_sds) return -1;
+    dict_entry *expire_entry = dict_find_ro(database->expires, key_sds);
+    sds_free(key_sds);
+    return expire_entry ? *(int64_t *)expire_entry->v.val : -1;
 }
 
-void db_remove_expire(credish_db *db, const char *key, int keylen) {
-    if (dict_size(db->expires) == 0) return;
-    sds tmp = sds_newlen(key, (size_t)keylen);
-    if (!tmp) return;
-    dict_delete(db->expires, tmp);
-    sds_free(tmp);
+void db_remove_expire(credish_db *database, const char *key, int key_len) {
+    if (dict_size(database->expires) == 0) return;
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    if (!key_sds) return;
+    dict_delete(database->expires, key_sds);
+    sds_free(key_sds);
 }
 
-void db_flush(credish_db *db) {
-    if (!db) return;
-    dict_free(db->keys);
-    dict_free(db->expires);
-    db->keys = dict_create(&keyspace_type);
-    db->expires = dict_create(&expires_type);
+void db_flush(credish_db *database) {
+    if (!database) return;
+    dict_free(database->keys);
+    dict_free(database->expires);
+    database->keys = dict_create(&keyspace_type);
+    database->expires = dict_create(&expires_type);
 }
 
-void db_purge_expired(credish_db *db) {
-    if (!db || dict_size(db->expires) == 0) return;
-    size_t cap = dict_size(db->expires);
-    sds *to_del = malloc(cap * sizeof(sds));
-    if (!to_del) return;
+void db_purge_expired(credish_db *database) {
+    if (!database || dict_size(database->expires) == 0) return;
+    size_t expire_cap = dict_size(database->expires);
+    sds *expired_keys = malloc(expire_cap * sizeof(sds));
+    if (!expired_keys) return;
 
-    int64_t now = now_ms();
-    size_t count = 0;
-    dict_iterator *it = dict_iter_new(db->expires);
-    if (it) {
-        dict_entry *e;
-        while ((e = dict_iter_next(it)) != NULL) {
-            int64_t dl = *(int64_t *)e->v.val;
-            if (now >= dl) {
-                sds dup = sds_dup((sds)e->key);
-                if (dup) to_del[count++] = dup;
+    int64_t current_ms = now_ms();
+    size_t expired_count = 0;
+    dict_iterator *expire_iter = dict_iter_new(database->expires);
+    if (expire_iter) {
+        dict_entry *expire_entry;
+        while ((expire_entry = dict_iter_next(expire_iter)) != NULL) {
+            int64_t deadline_ms = *(int64_t *)expire_entry->v.val;
+            if (current_ms >= deadline_ms) {
+                sds key_dup = sds_dup((sds)expire_entry->key);
+                if (key_dup) expired_keys[expired_count++] = key_dup;
             }
         }
-        dict_iter_free(it);
+        dict_iter_free(expire_iter);
     }
 
-    for (size_t i = 0; i < count; i++) {
-        dict_delete(db->keys, to_del[i]);
-        dict_delete(db->expires, to_del[i]);
-        sds_free(to_del[i]);
+    for (size_t idx = 0; idx < expired_count; idx++) {
+        dict_delete(database->keys, expired_keys[idx]);
+        dict_delete(database->expires, expired_keys[idx]);
+        sds_free(expired_keys[idx]);
     }
-    free(to_del);
+    free(expired_keys);
 }
 
 /* ------------------------------------------------------------------ */
@@ -256,32 +256,32 @@ void db_purge_expired(credish_db *db) {
 static void aof_write_record(credish_store *store, const char *cmd, int argc,
                              const char **argv, const size_t *argv_lens) {
     /* RESP-like inline format: *N\r\n$len\r\ndata\r\n... */
-    size_t cmdlen = strlen(cmd);
-    size_t total = (size_t)snprintf(NULL, 0, "*%d\r\n", argc + 1);
-    total += (size_t)snprintf(NULL, 0, "$%zu\r\n", cmdlen) + cmdlen + 2;
-    for (int i = 0; i < argc; i++) {
-        size_t len = argv_lens[i];
-        total += (size_t)snprintf(NULL, 0, "$%zu\r\n", len) + len + 2;
+    size_t cmd_len = strlen(cmd);
+    size_t total_bytes = (size_t)snprintf(NULL, 0, "*%d\r\n", argc + 1);
+    total_bytes += (size_t)snprintf(NULL, 0, "$%zu\r\n", cmd_len) + cmd_len + 2;
+    for (int arg_idx = 0; arg_idx < argc; arg_idx++) {
+        size_t arg_len = argv_lens[arg_idx];
+        total_bytes += (size_t)snprintf(NULL, 0, "$%zu\r\n", arg_len) + arg_len + 2;
     }
 
-    char *record = malloc(total);
-    if (!record) return;
+    char *record_buf = malloc(total_bytes);
+    if (!record_buf) return;
 
-    char *p = record;
-    p += sprintf(p, "*%d\r\n", argc + 1);
-    p += sprintf(p, "$%zu\r\n", cmdlen);
-    memcpy(p, cmd, cmdlen); p += cmdlen;
-    memcpy(p, "\r\n", 2); p += 2;
+    char *cursor = record_buf;
+    cursor += sprintf(cursor, "*%d\r\n", argc + 1);
+    cursor += sprintf(cursor, "$%zu\r\n", cmd_len);
+    memcpy(cursor, cmd, cmd_len); cursor += cmd_len;
+    memcpy(cursor, "\r\n", 2); cursor += 2;
 
-    for (int i = 0; i < argc; i++) {
-        size_t len = argv_lens[i];
-        p += sprintf(p, "$%zu\r\n", len);
-        memcpy(p, argv[i], len); p += len;
-        memcpy(p, "\r\n", 2); p += 2;
+    for (int arg_idx = 0; arg_idx < argc; arg_idx++) {
+        size_t arg_len = argv_lens[arg_idx];
+        cursor += sprintf(cursor, "$%zu\r\n", arg_len);
+        memcpy(cursor, argv[arg_idx], arg_len); cursor += arg_len;
+        memcpy(cursor, "\r\n", 2); cursor += 2;
     }
 
-    fwrite(record, 1, (size_t)(p - record), store->aof_file);
-    free(record);
+    fwrite(record_buf, 1, (size_t)(cursor - record_buf), store->aof_file);
+    free(record_buf);
 }
 
 void aof_log(credish_store *store, int db_id, const char *cmd, int argc,

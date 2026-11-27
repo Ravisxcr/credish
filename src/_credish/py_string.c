@@ -16,132 +16,132 @@ PyObject *py_get(PyObject *self, PyObject *args, PyObject *kwargs)
     (void)self;
     static char *kwlist[] = {"handle", "key", "with_encoding", NULL};
     PyObject *handle;
-    PyObject *pyobj_key;
+    PyObject *key_obj;
     int with_encoding = 0;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|p", kwlist,
-                                     &handle, &pyobj_key, &with_encoding))
+                                     &handle, &key_obj, &with_encoding))
         return NULL;
     credish_store *store = credish_get_store(handle);
     if (!store)
         return NULL;
 
     char *key;
-    int keylen;
-    if (!decode_key(pyobj_key, &key, &keylen))
+    int key_len;
+    if (!decode_key(key_obj, &key, &key_len))
         return NULL;
 
     credish_db *database = credish_get_db(handle, store);
     if (!database)
         return NULL;
 
-    sds val_copy = NULL;
-    int wrongtype = 0;
+    sds value_copy = NULL;
+    int is_wrong_type = 0;
     int encoding = OBJ_ENCODING_RAW;
-    int oom = 0;
+    int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
 
-    credishObject *candidate_obj = db_lookup(database, key, keylen);
-    if (candidate_obj)
+    credishObject *stored_obj = db_lookup(database, key, key_len);
+    if (stored_obj)
     {
-        if (candidate_obj->type != OBJ_STRING)
+        if (stored_obj->type != OBJ_STRING)
         {
-            wrongtype = 1;
+            is_wrong_type = 1;
         }
         else
         {
             int value_len;
-            char *value_ptr = obj_string_ptr(candidate_obj, &value_len);
-            encoding = candidate_obj->encoding;
-            val_copy = sds_newlen(value_ptr, (size_t)value_len);
-            if (!val_copy)
-                oom = 1;
+            char *value_ptr = obj_string_ptr(stored_obj, &value_len);
+            encoding = stored_obj->encoding;
+            value_copy = sds_newlen(value_ptr, (size_t)value_len);
+            if (!value_copy)
+                is_oom = 1;
         }
     }
 
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
-    if (wrongtype)
+    if (is_wrong_type)
     {
         PyErr_SetString(PyExc_TypeError, "WRONGTYPE: not a string");
         return NULL;
     }
-    if (oom)
+    if (is_oom)
         return PyErr_NoMemory();
-    if (!val_copy)
+    if (!value_copy)
         Py_RETURN_NONE;
 
-    PyObject *bytes_obj = PyBytes_FromStringAndSize(val_copy, (Py_ssize_t)SDS_LEN(val_copy));
-    sds_free(val_copy);
+    PyObject *bytes_obj = PyBytes_FromStringAndSize(value_copy, (Py_ssize_t)SDS_LEN(value_copy));
+    sds_free(value_copy);
     if (!bytes_obj)
         return NULL;
     if (!with_encoding)
         return bytes_obj;
 
-    PyObject *enc_obj = PyLong_FromLong(encoding);
-    if (!enc_obj)
+    PyObject *encoding_obj = PyLong_FromLong(encoding);
+    if (!encoding_obj)
     {
         Py_DECREF(bytes_obj);
         return NULL;
     }
-    PyObject *tuple = PyTuple_Pack(2, bytes_obj, enc_obj);
+    PyObject *result_tuple = PyTuple_Pack(2, bytes_obj, encoding_obj);
     Py_DECREF(bytes_obj);
-    Py_DECREF(enc_obj);
-    return tuple;
+    Py_DECREF(encoding_obj);
+    return result_tuple;
 }
 
 PyObject *py_get_encoding(PyObject *self, PyObject *args)
 {
     (void)self;
     PyObject *handle;
-    PyObject *pyobj_key;
+    PyObject *key_obj;
 
-    if (!PyArg_ParseTuple(args, "OO", &handle, &pyobj_key))
+    if (!PyArg_ParseTuple(args, "OO", &handle, &key_obj))
         return NULL;
     credish_store *store = credish_get_store(handle);
     if (!store)
         return NULL;
 
     char *key;
-    int keylen;
-    if (!decode_key(pyobj_key, &key, &keylen))
+    int key_len;
+    if (!decode_key(key_obj, &key, &key_len))
         return NULL;
 
     credish_db *database = credish_get_db(handle, store);
     if (!database)
         return NULL;
 
-    int found = 0;
-    int wrongtype = 0;
+    int key_found = 0;
+    int is_wrong_type = 0;
     int encoding = 0;
 
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
 
-    credishObject *candidate_obj = db_lookup(database, key, keylen);
-    if (candidate_obj)
+    credishObject *stored_obj = db_lookup(database, key, key_len);
+    if (stored_obj)
     {
-        if (candidate_obj->type != OBJ_STRING)
-            wrongtype = 1;
+        if (stored_obj->type != OBJ_STRING)
+            is_wrong_type = 1;
         else
         {
-            found = 1;
-            encoding = candidate_obj->encoding;
+            key_found = 1;
+            encoding = stored_obj->encoding;
         }
     }
 
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
-    if (wrongtype)
+    if (is_wrong_type)
     {
         PyErr_SetString(PyExc_TypeError, "WRONGTYPE: not a string");
         return NULL;
     }
-    if (!found)
+    if (!key_found)
         Py_RETURN_NONE;
     return PyLong_FromLong(encoding);
 }
@@ -151,31 +151,32 @@ PyObject *py_set(PyObject *self, PyObject *args, PyObject *kwargs)
     (void)self;
     static char *kwlist[] = {"handle", "key", "value", "ex", "px", "nx", "xx", "value_encoding", NULL};
     PyObject *handle;
-    PyObject *pyobj_key;
-    PyObject *pyobj_value;
+    PyObject *key_obj;
+    PyObject *value_pyobj;
     char *key;
-    int keylen;
+    int key_len;
     int did_set = 0;
     int value_encoding = OBJ_ENCODING_RAW;
-    int ex = -1, px = -1, nx = 0, xx = 0;
-    char encbuf[12];
-    char pxatbuf[32];
+    int expire_seconds = -1, expire_ms = -1, only_if_absent = 0, only_if_exists = 0;
+    char encoding_buf[12];
+    char pxat_buf[32];
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOO|iibbi", kwlist,
-                                     &handle, &pyobj_key, &pyobj_value, &ex, &px, &nx, &xx, &value_encoding))
+                                     &handle, &key_obj, &value_pyobj,
+                                     &expire_seconds, &expire_ms, &only_if_absent, &only_if_exists, &value_encoding))
         return NULL;
 
     credish_store *store = credish_get_store(handle);
     if (!store)
         return NULL;
 
-    if (!decode_key(pyobj_key, &key, &keylen))
+    if (!decode_key(key_obj, &key, &key_len))
         return NULL;
     credish_db *database = credish_get_db(handle, store);
     if (!database)
         return NULL;
 
-    sds value_sds = pyobj_to_sds(pyobj_value);
+    sds value_sds = pyobj_to_sds(value_pyobj);
     if (!value_sds)
         return NULL;
 
@@ -189,42 +190,42 @@ PyObject *py_set(PyObject *self, PyObject *args, PyObject *kwargs)
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
 
-    if (!(nx && db_lookup(database, key, keylen)) &&
-        !(xx && !db_lookup(database, key, keylen)))
+    if (!(only_if_absent && db_lookup(database, key, key_len)) &&
+        !(only_if_exists && !db_lookup(database, key, key_len)))
     {
         int has_expire = 0;
         int64_t deadline_ms = -1;
-        db_set(database, key, keylen, value_obj, store);
-        if (ex >= 0)
+        db_set(database, key, key_len, value_obj, store);
+        if (expire_seconds >= 0)
         {
-            deadline_ms = now_ms_mod() + (int64_t)ex * 1000LL;
-            db_set_expire(database, key, keylen, deadline_ms);
+            deadline_ms = now_ms_mod() + (int64_t)expire_seconds * 1000LL;
+            db_set_expire(database, key, key_len, deadline_ms);
             has_expire = 1;
         }
-        else if (px >= 0)
+        else if (expire_ms >= 0)
         {
-            deadline_ms = now_ms_mod() + (int64_t)px;
-            db_set_expire(database, key, keylen, deadline_ms);
+            deadline_ms = now_ms_mod() + (int64_t)expire_ms;
+            db_set_expire(database, key, key_len, deadline_ms);
             has_expire = 1;
         }
         else
         {
-            db_remove_expire(database, key, keylen);
+            db_remove_expire(database, key, key_len);
         }
 
-        int enclen = snprintf(encbuf, sizeof(encbuf), "%d", value_encoding);
+        int encoding_len = snprintf(encoding_buf, sizeof(encoding_buf), "%d", value_encoding);
         if (has_expire)
         {
-            int pxatlen = snprintf(pxatbuf, sizeof(pxatbuf), "%lld", (long long)deadline_ms);
-            const char *argv_arr[] = {key, (char *)value_obj->ptr, "FMT", encbuf, "PXAT", pxatbuf};
-            size_t argv_lens[] = {(size_t)keylen, (size_t)SDS_LEN((sds)value_obj->ptr), 3, (size_t)enclen, 4, (size_t)pxatlen};
-            aof_log(store, database->id, "SET", 6, argv_arr, argv_lens);
+            int pxat_len = snprintf(pxat_buf, sizeof(pxat_buf), "%lld", (long long)deadline_ms);
+            const char *aof_argv[] = {key, (char *)value_obj->ptr, "FMT", encoding_buf, "PXAT", pxat_buf};
+            size_t aof_lens[] = {(size_t)key_len, (size_t)SDS_LEN((sds)value_obj->ptr), 3, (size_t)encoding_len, 4, (size_t)pxat_len};
+            aof_log(store, database->id, "SET", 6, aof_argv, aof_lens);
         }
         else
         {
-            const char *argv_arr[] = {key, (char *)value_obj->ptr, "FMT", encbuf};
-            size_t argv_lens[] = {(size_t)keylen, (size_t)SDS_LEN((sds)value_obj->ptr), 3, (size_t)enclen};
-            aof_log(store, database->id, "SET", 4, argv_arr, argv_lens);
+            const char *aof_argv[] = {key, (char *)value_obj->ptr, "FMT", encoding_buf};
+            size_t aof_lens[] = {(size_t)key_len, (size_t)SDS_LEN((sds)value_obj->ptr), 3, (size_t)encoding_len};
+            aof_log(store, database->id, "SET", 4, aof_argv, aof_lens);
         }
         did_set = 1;
     }
@@ -245,10 +246,10 @@ PyObject *py_incrby(PyObject *self, PyObject *args)
 {
     (void)self;
     PyObject *handle;
-    PyObject *pyobj_key;
+    PyObject *key_obj;
     long long amount;
 
-    if (!PyArg_ParseTuple(args, "OOL", &handle, &pyobj_key, &amount))
+    if (!PyArg_ParseTuple(args, "OOL", &handle, &key_obj, &amount))
         return NULL;
 
     credish_store *store = credish_get_store(handle);
@@ -256,8 +257,8 @@ PyObject *py_incrby(PyObject *self, PyObject *args)
         return NULL;
 
     char *key;
-    int keylen;
-    if (!decode_key(pyobj_key, &key, &keylen))
+    int key_len;
+    if (!decode_key(key_obj, &key, &key_len))
         return NULL;
 
     credish_db *database = credish_get_db(handle, store);
@@ -265,37 +266,37 @@ PyObject *py_incrby(PyObject *self, PyObject *args)
         return NULL;
 
     long long result_val = 0;
-    int wrongtype = 0;
-    int bad_int = 0;
-    int oom = 0;
+    int is_wrong_type = 0;
+    int is_bad_int = 0;
+    int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
 
-    credishObject *existing_obj = db_lookup(database, key, keylen);
+    credishObject *existing_obj = db_lookup(database, key, key_len);
     if (existing_obj)
     {
         if (existing_obj->type != OBJ_STRING)
         {
-            wrongtype = 1;
+            is_wrong_type = 1;
         }
         else
         {
-            int val_str_len;
-            char *val_str = obj_string_ptr(existing_obj, &val_str_len);
+            int value_str_len;
+            char *value_str = obj_string_ptr(existing_obj, &value_str_len);
             char num_str_buf[64];
-            char *end;
+            char *parse_end;
 
-            memcpy(num_str_buf, val_str, val_str_len < 63 ? (size_t)val_str_len : 63);
-            num_str_buf[val_str_len < 63 ? val_str_len : 63] = '\0';
+            memcpy(num_str_buf, value_str, value_str_len < 63 ? (size_t)value_str_len : 63);
+            num_str_buf[value_str_len < 63 ? value_str_len : 63] = '\0';
 
-            result_val = strtoll(num_str_buf, &end, 10);
-            if (*end != '\0')
-                bad_int = 1;
+            result_val = strtoll(num_str_buf, &parse_end, 10);
+            if (*parse_end != '\0')
+                is_bad_int = 1;
         }
     }
 
-    if (!wrongtype && !bad_int)
+    if (!is_wrong_type && !is_bad_int)
     {
         result_val += amount;
 
@@ -305,15 +306,15 @@ PyObject *py_incrby(PyObject *self, PyObject *args)
         credishObject *new_obj = obj_create_string(result_str_buf, result_str_len);
         if (!new_obj)
         {
-            oom = 1;
+            is_oom = 1;
         }
         else
         {
-            db_set(database, key, keylen, new_obj, store);
+            db_set(database, key, key_len, new_obj, store);
             char amount_buf[24];
-            int amount_n = snprintf(amount_buf, sizeof(amount_buf), "%lld", amount);
+            int amount_len = snprintf(amount_buf, sizeof(amount_buf), "%lld", amount);
             const char *incrby_argv[] = {key, amount_buf};
-            size_t incrby_lens[] = {(size_t)keylen, (size_t)amount_n};
+            size_t incrby_lens[] = {(size_t)key_len, (size_t)amount_len};
             aof_log(store, database->id, "INCRBY", 2, incrby_argv, incrby_lens);
         }
     }
@@ -321,17 +322,17 @@ PyObject *py_incrby(PyObject *self, PyObject *args)
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
-    if (wrongtype)
+    if (is_wrong_type)
     {
         PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
         return NULL;
     }
-    if (bad_int)
+    if (is_bad_int)
     {
         PyErr_SetString(PyExc_ValueError, "not an integer");
         return NULL;
     }
-    if (oom)
+    if (is_oom)
         return PyErr_NoMemory();
 
     return PyLong_FromLongLong(result_val);

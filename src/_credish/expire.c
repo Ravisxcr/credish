@@ -20,52 +20,52 @@ static int64_t sweep_now_ms(void) {
     return credish_now_ms();
 }
 
-static int sweep_db_sample(credish_db *db, unsigned int *seed) {
-    size_t total = dict_size(db->expires);
-    if (total == 0) return 0;
+static int sweep_db_sample(credish_db *database, unsigned int *seed) {
+    size_t total_expires = dict_size(database->expires);
+    if (total_expires == 0) return 0;
 
-    size_t offset = (total > SWEEP_SAMPLE_SIZE)
-        ? (size_t)(credish_rand_r(seed) % (unsigned int)(total - SWEEP_SAMPLE_SIZE + 1))
+    size_t skip_offset = (total_expires > SWEEP_SAMPLE_SIZE)
+        ? (size_t)(credish_rand_r(seed) % (unsigned int)(total_expires - SWEEP_SAMPLE_SIZE + 1))
         : 0;
-    dict_iterator *it = dict_iter_new(db->expires);
-    if (!it) return 0;
-    dict_entry    *e;
+    dict_iterator *expire_iter = dict_iter_new(database->expires);
+    if (!expire_iter) return 0;
+    dict_entry *expire_entry;
 
-    sds to_del[SWEEP_SAMPLE_SIZE];
-    int sampled = 0;
-    int expired = 0;
+    sds expired_keys[SWEEP_SAMPLE_SIZE];
+    int sampled_count = 0;
+    int expired_count = 0;
 
-    while (offset-- > 0 && dict_iter_next(it) != NULL) {
+    while (skip_offset-- > 0 && dict_iter_next(expire_iter) != NULL) {
         /* Skip to a different point each cycle so cold expired keys do not
            depend on dictionary iteration order for cleanup. */
     }
 
-    int64_t now = sweep_now_ms();
-    while ((e = dict_iter_next(it)) != NULL && sampled < SWEEP_SAMPLE_SIZE) {
-        sampled++;
-        int64_t dl = *(int64_t *)e->v.val;
-        if (now >= dl) {
-            sds dup = sds_dup((sds)e->key);
-            if (dup)
-                to_del[expired++] = dup;
+    int64_t current_ms = sweep_now_ms();
+    while ((expire_entry = dict_iter_next(expire_iter)) != NULL && sampled_count < SWEEP_SAMPLE_SIZE) {
+        sampled_count++;
+        int64_t deadline_ms = *(int64_t *)expire_entry->v.val;
+        if (current_ms >= deadline_ms) {
+            sds key_dup = sds_dup((sds)expire_entry->key);
+            if (key_dup)
+                expired_keys[expired_count++] = key_dup;
         }
     }
-    dict_iter_free(it);
+    dict_iter_free(expire_iter);
 
-    for (int i = 0; i < expired; i++) {
-        dict_delete(db->keys, to_del[i]);
-        dict_delete(db->expires, to_del[i]);
-        sds_free(to_del[i]);
+    for (int idx = 0; idx < expired_count; idx++) {
+        dict_delete(database->keys, expired_keys[idx]);
+        dict_delete(database->expires, expired_keys[idx]);
+        sds_free(expired_keys[idx]);
     }
 
-    return sampled > 0 &&
-           expired * SWEEP_STOP_DEN >= sampled * SWEEP_STOP_NUM;
+    return sampled_count > 0 &&
+           expired_count * SWEEP_STOP_DEN >= sampled_count * SWEEP_STOP_NUM;
 }
 
-static void sweep_db(credish_db *db, unsigned int *seed) {
-    int loops = 0;
-    while (loops++ < SWEEP_MAX_LOOPS && sweep_db_sample(db, seed)) {
-        if (dict_size(db->expires) == 0) return;
+static void sweep_db(credish_db *database, unsigned int *seed) {
+    int loop_count = 0;
+    while (loop_count++ < SWEEP_MAX_LOOPS && sweep_db_sample(database, seed)) {
+        if (dict_size(database->expires) == 0) return;
     }
 }
 

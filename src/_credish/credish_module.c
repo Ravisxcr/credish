@@ -139,15 +139,15 @@ static PyObject *py_dbsize(PyObject *self, PyObject *args)
     if (!database)
         return PyLong_FromLong(0);
 
-    size_t size = 0;
+    size_t key_count = 0;
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
     db_purge_expired(database);
-    size = dict_size(database->keys);
+    key_count = dict_size(database->keys);
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
-    return PyLong_FromSsize_t((Py_ssize_t)size);
+    return PyLong_FromSsize_t((Py_ssize_t)key_count);
 }
 
 static PyObject *py_save(PyObject *self, PyObject *args)

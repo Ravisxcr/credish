@@ -38,24 +38,24 @@ typedef struct credish_store {
     int       sweep_running;
 } credish_store;
 
-credish_store *store_open(const credish_config *cfg);
+credish_store *store_open(const credish_config *config);
 void           store_close(credish_store *store);
 
 /* Internal db access (caller holds lock) */
 credish_db    *store_select_db(credish_store *store, int db_id);
-credishObject *db_lookup(credish_db *db, const char *key, int keylen);
-credishObject *db_lookup_write(credish_db *db, const char *key, int keylen);
-int            db_set(credish_db *db, const char *key, int keylen,
-                      credishObject *val, credish_store *store);
-int            db_del(credish_db *db, const char *key, int keylen,
+credishObject *db_lookup(credish_db *database, const char *key, int key_len);
+credishObject *db_lookup_write(credish_db *database, const char *key, int key_len);
+int            db_set(credish_db *database, const char *key, int key_len,
+                      credishObject *value, credish_store *store);
+int            db_del(credish_db *database, const char *key, int key_len,
                       credish_store *store);
-void           db_set_expire(credish_db *db, const char *key, int keylen,
+void           db_set_expire(credish_db *database, const char *key, int key_len,
                              int64_t deadline_ms);
-int64_t        db_get_expire(credish_db *db, const char *key, int keylen);
-void           db_remove_expire(credish_db *db, const char *key, int keylen);
-int            db_is_expired(credish_db *db, const char *key, int keylen);
-void           db_flush(credish_db *db);
-void           db_purge_expired(credish_db *db);
+int64_t        db_get_expire(credish_db *database, const char *key, int key_len);
+void           db_remove_expire(credish_db *database, const char *key, int key_len);
+int            db_is_expired(credish_db *database, const char *key, int key_len);
+void           db_flush(credish_db *database);
+void           db_purge_expired(credish_db *database);
 
 /* AOF helpers (internal) */
 void aof_append_len(credish_store *store, const char *cmd, int argc,

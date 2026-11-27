@@ -15,8 +15,8 @@ extern int g_closed_sentinel;
 credish_store *credish_get_store(PyObject *handle);
 int get_db_id(PyObject *handle);
 credish_db *credish_get_db(PyObject *handle, credish_store *store);
-int decode_key(PyObject *obj, char **out, int *out_len);
-sds pyobj_to_sds(PyObject *object);
+int decode_key(PyObject *py_obj, char **key_out, int *key_len_out);
+sds pyobj_to_sds(PyObject *py_obj);
 int64_t now_ms_mod(void);
 
 #endif /* CREDISH_PY_HELPERS_H */

@@ -46,19 +46,25 @@ int aof_open(credish_store *store) {
 
 /* Read one RESP bulk string $<len>\r\n<data>\r\n
  * Returns malloc'd buffer (caller frees) or NULL on error/EOF. */
-static char *read_bulk(FILE *f, size_t *out_len) {
+static char *read_bulk(FILE *file, size_t *out_len) {
     char line[256];
-    if (!fgets(line, sizeof(line), f)) return NULL;
+    if (!fgets(line, sizeof(line), file)) return NULL;
     if (line[0] != '$') return NULL;
-    long long len = atoll(line + 1);
-    if (len < 0 || (size_t)len > SDS_MAX_ALLOC) return NULL;
-    char *buf = malloc((size_t)len + 1);
+    long long bulk_len = atoll(line + 1);
+    if (bulk_len < 0 || (size_t)bulk_len > SDS_MAX_ALLOC) return NULL;
+    char *buf = malloc((size_t)bulk_len + 1);
     if (!buf) return NULL;
-    if (len > 0 && fread(buf, 1, (size_t)len, f) != (size_t)len) { free(buf); return NULL; }
-    buf[len] = '\0';
+    if (bulk_len > 0 && fread(buf, 1, (size_t)bulk_len, file) != (size_t)bulk_len) {
+        free(buf);
+        return NULL;
+    }
+    buf[bulk_len] = '\0';
     /* consume \r\n */
-    if (fgetc(f) != '\r' || fgetc(f) != '\n') { free(buf); return NULL; }
-    *out_len = (size_t)len;
+    if (fgetc(file) != '\r' || fgetc(file) != '\n') {
+        free(buf);
+        return NULL;
+    }
+    *out_len = (size_t)bulk_len;
     return buf;
 }
 
@@ -73,190 +79,194 @@ static char *read_bulk(FILE *f, size_t *out_len) {
  */
 static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, size_t *argv_lens) {
     if (argc < 1) return;
-    credish_db *db = store_select_db(store, db_id);
-    if (!db) return;
+    credish_db *database = store_select_db(store, db_id);
+    if (!database) return;
     char *cmd = argv[0];
 
-#define ARGC_MIN(n) if (argc < (n)) return
+#define ARGC_MIN(min_args) if (argc < (min_args)) return
 
     if (credish_strcasecmp(cmd, "SET") == 0) {
         ARGC_MIN(3);
         int encoding = OBJ_ENCODING_RAW;
         int has_expire = 0;
-        int64_t dl = -1;
-        for (int i = 3; i + 1 < argc; i++) {
-            if (credish_strcasecmp(argv[i], "FMT") == 0) {
-                encoding = atoi(argv[i + 1]);
-                i++;
-            } else if (credish_strcasecmp(argv[i], "EX") == 0) {
-                int64_t sec = atoll(argv[i + 1]);
-                dl = credish_now_ms() + sec * 1000LL;
+        int64_t deadline_ms = -1;
+        for (int arg_idx = 3; arg_idx + 1 < argc; arg_idx++) {
+            if (credish_strcasecmp(argv[arg_idx], "FMT") == 0) {
+                encoding = atoi(argv[arg_idx + 1]);
+                arg_idx++;
+            } else if (credish_strcasecmp(argv[arg_idx], "EX") == 0) {
+                int64_t expire_sec = atoll(argv[arg_idx + 1]);
+                deadline_ms = credish_now_ms() + expire_sec * 1000LL;
                 has_expire = 1;
-                i++;
-            } else if (credish_strcasecmp(argv[i], "PX") == 0) {
-                int64_t ms = atoll(argv[i + 1]);
-                dl = credish_now_ms() + ms;
+                arg_idx++;
+            } else if (credish_strcasecmp(argv[arg_idx], "PX") == 0) {
+                int64_t expire_ms = atoll(argv[arg_idx + 1]);
+                deadline_ms = credish_now_ms() + expire_ms;
                 has_expire = 1;
-                i++;
-            } else if (credish_strcasecmp(argv[i], "PXAT") == 0) {
-                dl = atoll(argv[i + 1]);
+                arg_idx++;
+            } else if (credish_strcasecmp(argv[arg_idx], "PXAT") == 0) {
+                deadline_ms = atoll(argv[arg_idx + 1]);
                 has_expire = 1;
-                i++;
+                arg_idx++;
             }
         }
-        if (has_expire && credish_now_ms() >= dl) {
-            db_del(db, argv[1], (int)argv_lens[1], store);
+        if (has_expire && credish_now_ms() >= deadline_ms) {
+            db_del(database, argv[1], (int)argv_lens[1], store);
         } else {
-            credishObject *o = obj_create_string_encoded(argv[2], (int)argv_lens[2], encoding);
-            if (o) {
-                db_set(db, argv[1], (int)argv_lens[1], o, store);
+            credishObject *obj = obj_create_string_encoded(argv[2], (int)argv_lens[2], encoding);
+            if (obj) {
+                db_set(database, argv[1], (int)argv_lens[1], obj, store);
                 if (has_expire)
-                    db_set_expire(db, argv[1], (int)argv_lens[1], dl);
+                    db_set_expire(database, argv[1], (int)argv_lens[1], deadline_ms);
                 else
-                    db_remove_expire(db, argv[1], (int)argv_lens[1]);
+                    db_remove_expire(database, argv[1], (int)argv_lens[1]);
             }
         }
     } else if (credish_strcasecmp(cmd, "DEL") == 0) {
-        for (int i = 1; i < argc; i++)
-            db_del(db, argv[i], (int)argv_lens[i], store);
+        for (int arg_idx = 1; arg_idx < argc; arg_idx++)
+            db_del(database, argv[arg_idx], (int)argv_lens[arg_idx], store);
     } else if (credish_strcasecmp(cmd, "EXPIRE") == 0) {
         ARGC_MIN(3);
-        int64_t sec = atoll(argv[2]);
-        if (sec <= 0) {
-            db_del(db, argv[1], (int)argv_lens[1], store);
-        } else if (db_lookup(db, argv[1], (int)argv_lens[1])) {
-            int64_t dl = credish_now_ms() + sec * 1000LL;
-            db_set_expire(db, argv[1], (int)argv_lens[1], dl);
+        int64_t expire_sec = atoll(argv[2]);
+        if (expire_sec <= 0) {
+            db_del(database, argv[1], (int)argv_lens[1], store);
+        } else if (db_lookup(database, argv[1], (int)argv_lens[1])) {
+            int64_t deadline_ms = credish_now_ms() + expire_sec * 1000LL;
+            db_set_expire(database, argv[1], (int)argv_lens[1], deadline_ms);
         }
     } else if (credish_strcasecmp(cmd, "PEXPIRE") == 0) {
         ARGC_MIN(3);
-        int64_t ms = atoll(argv[2]);
-        if (ms <= 0) {
-            db_del(db, argv[1], (int)argv_lens[1], store);
-        } else if (db_lookup(db, argv[1], (int)argv_lens[1])) {
-            int64_t dl = credish_now_ms() + ms;
-            db_set_expire(db, argv[1], (int)argv_lens[1], dl);
+        int64_t expire_ms = atoll(argv[2]);
+        if (expire_ms <= 0) {
+            db_del(database, argv[1], (int)argv_lens[1], store);
+        } else if (db_lookup(database, argv[1], (int)argv_lens[1])) {
+            int64_t deadline_ms = credish_now_ms() + expire_ms;
+            db_set_expire(database, argv[1], (int)argv_lens[1], deadline_ms);
         }
     } else if (credish_strcasecmp(cmd, "PEXPIREAT") == 0) {
         ARGC_MIN(3);
-        int64_t dl = atoll(argv[2]);
-        if (credish_now_ms() >= dl) {
-            db_del(db, argv[1], (int)argv_lens[1], store);
-        } else if (db_lookup(db, argv[1], (int)argv_lens[1])) {
-            db_set_expire(db, argv[1], (int)argv_lens[1], dl);
+        int64_t deadline_ms = atoll(argv[2]);
+        if (credish_now_ms() >= deadline_ms) {
+            db_del(database, argv[1], (int)argv_lens[1], store);
+        } else if (db_lookup(database, argv[1], (int)argv_lens[1])) {
+            db_set_expire(database, argv[1], (int)argv_lens[1], deadline_ms);
         }
     } else if (credish_strcasecmp(cmd, "PERSIST") == 0) {
         ARGC_MIN(2);
-        db_remove_expire(db, argv[1], (int)argv_lens[1]);
+        db_remove_expire(database, argv[1], (int)argv_lens[1]);
     } else if (credish_strcasecmp(cmd, "SELECT") == 0) {
-        /* no-op during replay: db index tracked in AOF header per-command */
+        /* no-op during replay: db index tracked in aof_load */
     } else if (credish_strcasecmp(cmd, "FLUSHDB") == 0) {
-        db_flush(db);
+        db_flush(database);
     } else if (credish_strcasecmp(cmd, "INCRBY") == 0) {
         ARGC_MIN(3);
-        long long val = 0;
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (o && o->type == OBJ_STRING) {
-            int vlen; char *vptr = obj_string_ptr(o, &vlen);
-            char tmp[64]; int cplen = vlen < 63 ? vlen : 63;
-            memcpy(tmp, vptr, (size_t)cplen); tmp[cplen] = '\0';
-            val = strtoll(tmp, NULL, 10);
+        long long int_val = 0;
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (obj && obj->type == OBJ_STRING) {
+            int value_len;
+            char *value_ptr = obj_string_ptr(obj, &value_len);
+            char num_buf[64];
+            int copy_len = value_len < 63 ? value_len : 63;
+            memcpy(num_buf, value_ptr, (size_t)copy_len);
+            num_buf[copy_len] = '\0';
+            int_val = strtoll(num_buf, NULL, 10);
         }
-        val += strtoll(argv[2], NULL, 10);
-        char buf[24]; int blen = snprintf(buf, sizeof(buf), "%lld", val);
-        credishObject *new_o = obj_create_string(buf, blen);
-        if (new_o) db_set(db, argv[1], (int)argv_lens[1], new_o, store);
+        int_val += strtoll(argv[2], NULL, 10);
+        char result_buf[24];
+        int result_len = snprintf(result_buf, sizeof(result_buf), "%lld", int_val);
+        credishObject *new_obj = obj_create_string(result_buf, result_len);
+        if (new_obj) db_set(database, argv[1], (int)argv_lens[1], new_obj, store);
     } else if (credish_strcasecmp(cmd, "RPUSH") == 0) {
         ARGC_MIN(3);
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (!o) {
-            o = obj_create_list();
-            if (o) db_set(db, argv[1], (int)argv_lens[1], o, store);
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (!obj) {
+            obj = obj_create_list();
+            if (obj) db_set(database, argv[1], (int)argv_lens[1], obj, store);
         }
-        if (o && o->type == OBJ_LIST) {
-            adlist *l = (adlist *)o->ptr;
-            for (int i = 2; i < argc; i++) {
-                sds v = sds_newlen(argv[i], argv_lens[i]);
-                if (v) adlist_push_tail(l, v);
+        if (obj && obj->type == OBJ_LIST) {
+            adlist *list_ptr = (adlist *)obj->ptr;
+            for (int arg_idx = 2; arg_idx < argc; arg_idx++) {
+                sds elem_sds = sds_newlen(argv[arg_idx], argv_lens[arg_idx]);
+                if (elem_sds) adlist_push_tail(list_ptr, elem_sds);
             }
         }
     } else if (credish_strcasecmp(cmd, "LPUSH") == 0) {
         ARGC_MIN(3);
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (!o) {
-            o = obj_create_list();
-            if (o) db_set(db, argv[1], (int)argv_lens[1], o, store);
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (!obj) {
+            obj = obj_create_list();
+            if (obj) db_set(database, argv[1], (int)argv_lens[1], obj, store);
         }
-        if (o && o->type == OBJ_LIST) {
-            adlist *l = (adlist *)o->ptr;
-            for (int i = 2; i < argc; i++) {
-                sds v = sds_newlen(argv[i], argv_lens[i]);
-                if (v) adlist_push_head(l, v);
+        if (obj && obj->type == OBJ_LIST) {
+            adlist *list_ptr = (adlist *)obj->ptr;
+            for (int arg_idx = 2; arg_idx < argc; arg_idx++) {
+                sds elem_sds = sds_newlen(argv[arg_idx], argv_lens[arg_idx]);
+                if (elem_sds) adlist_push_head(list_ptr, elem_sds);
             }
         }
     } else if (credish_strcasecmp(cmd, "ZADD") == 0) {
         ARGC_MIN(4);
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (!o) {
-            o = obj_create_zset();
-            if (o) db_set(db, argv[1], (int)argv_lens[1], o, store);
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (!obj) {
+            obj = obj_create_zset();
+            if (obj) db_set(database, argv[1], (int)argv_lens[1], obj, store);
         }
-        if (o && o->type == OBJ_ZSET) {
-            zset *zs = (zset *)o->ptr;
-            for (int i = 2; i + 1 < argc; i += 2) {
-                double score = strtod(argv[i], NULL);
-                sds member = sds_newlen(argv[i + 1], argv_lens[i + 1]);
-                if (!member) continue;
-                double *oldp = dict_fetch_value(zs->dict, member);
-                if (oldp) zsl_delete(zs->zsl, *oldp, member);
-                dict_replace(zs->dict, member, &score);
-                zsl_insert(zs->zsl, score, sds_dup(member));
-                sds_free(member);
+        if (obj && obj->type == OBJ_ZSET) {
+            zset *zset_ptr = (zset *)obj->ptr;
+            for (int arg_idx = 2; arg_idx + 1 < argc; arg_idx += 2) {
+                double score = strtod(argv[arg_idx], NULL);
+                sds member_sds = sds_newlen(argv[arg_idx + 1], argv_lens[arg_idx + 1]);
+                if (!member_sds) continue;
+                double *old_score_ptr = dict_fetch_value(zset_ptr->dict, member_sds);
+                if (old_score_ptr) zsl_delete(zset_ptr->zsl, *old_score_ptr, member_sds);
+                dict_replace(zset_ptr->dict, member_sds, &score);
+                zsl_insert(zset_ptr->zsl, score, sds_dup(member_sds));
+                sds_free(member_sds);
             }
         }
     } else if (credish_strcasecmp(cmd, "ZREM") == 0) {
         ARGC_MIN(3);
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (o && o->type == OBJ_ZSET) {
-            zset *zs = (zset *)o->ptr;
-            for (int i = 2; i < argc; i++) {
-                sds member = sds_newlen(argv[i], argv_lens[i]);
-                if (!member) continue;
-                double *score = dict_fetch_value(zs->dict, member);
-                if (score) {
-                    double old = *score;
-                    zsl_delete(zs->zsl, old, member);
-                    dict_delete(zs->dict, member);
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (obj && obj->type == OBJ_ZSET) {
+            zset *zset_ptr = (zset *)obj->ptr;
+            for (int arg_idx = 2; arg_idx < argc; arg_idx++) {
+                sds member_sds = sds_newlen(argv[arg_idx], argv_lens[arg_idx]);
+                if (!member_sds) continue;
+                double *score_ptr = dict_fetch_value(zset_ptr->dict, member_sds);
+                if (score_ptr) {
+                    double old_score = *score_ptr;
+                    zsl_delete(zset_ptr->zsl, old_score, member_sds);
+                    dict_delete(zset_ptr->dict, member_sds);
                 }
-                sds_free(member);
+                sds_free(member_sds);
             }
         }
     } else if (credish_strcasecmp(cmd, "HSET") == 0) {
         ARGC_MIN(4);
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (!o) {
-            o = obj_create_hash();
-            if (o) db_set(db, argv[1], (int)argv_lens[1], o, store);
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (!obj) {
+            obj = obj_create_hash();
+            if (obj) db_set(database, argv[1], (int)argv_lens[1], obj, store);
         }
-        if (o && o->type == OBJ_HASH) {
-            dict *d = (dict *)o->ptr;
-            for (int i = 2; i + 1 < argc; i += 2) {
-                sds field = sds_newlen(argv[i], argv_lens[i]);
-                sds val = sds_newlen(argv[i + 1], argv_lens[i + 1]);
-                if (field && val) dict_replace(d, field, val);
-                sds_free(field);
-                sds_free(val);
+        if (obj && obj->type == OBJ_HASH) {
+            dict *hash_dict = (dict *)obj->ptr;
+            for (int arg_idx = 2; arg_idx + 1 < argc; arg_idx += 2) {
+                sds field_sds = sds_newlen(argv[arg_idx], argv_lens[arg_idx]);
+                sds val_sds = sds_newlen(argv[arg_idx + 1], argv_lens[arg_idx + 1]);
+                if (field_sds && val_sds) dict_replace(hash_dict, field_sds, val_sds);
+                sds_free(field_sds);
+                sds_free(val_sds);
             }
         }
     } else if (credish_strcasecmp(cmd, "HDEL") == 0) {
         ARGC_MIN(3);
-        credishObject *o = db_lookup(db, argv[1], (int)argv_lens[1]);
-        if (o && o->type == OBJ_HASH) {
-            dict *d = (dict *)o->ptr;
-            for (int i = 2; i < argc; i++) {
-                sds field = sds_newlen(argv[i], argv_lens[i]);
-                if (field) dict_delete(d, field);
-                sds_free(field);
+        credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
+        if (obj && obj->type == OBJ_HASH) {
+            dict *hash_dict = (dict *)obj->ptr;
+            for (int arg_idx = 2; arg_idx < argc; arg_idx++) {
+                sds field_sds = sds_newlen(argv[arg_idx], argv_lens[arg_idx]);
+                if (field_sds) dict_delete(hash_dict, field_sds);
+                sds_free(field_sds);
             }
         }
     }
@@ -268,46 +278,46 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
 /* ------------------------------------------------------------------ */
 
 int aof_load(credish_store *store) {
-    char path[600];
-    aof_path(path, sizeof(path), store->config.data_dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+    char aof_file_path[600];
+    aof_path(aof_file_path, sizeof(aof_file_path), store->config.data_dir);
+    FILE *file = fopen(aof_file_path, "rb");
+    if (!file) return -1;
     char *replay_buf = malloc(AOF_REPLAY_BUFFER_SIZE);
     if (replay_buf)
-        setvbuf(f, replay_buf, _IOFBF, AOF_REPLAY_BUFFER_SIZE);
+        setvbuf(file, replay_buf, _IOFBF, AOF_REPLAY_BUFFER_SIZE);
 
     int db_id = 0;
     char line[1024];
-    while (fgets(line, sizeof(line), f)) {
+    while (fgets(line, sizeof(line), file)) {
         if (line[0] != '*') continue;
-        int n = atoi(line + 1);
-        if (n <= 0) continue;
+        int argc_parsed = atoi(line + 1);
+        if (argc_parsed <= 0) continue;
 
-        char **argv = calloc(n, sizeof(char *));
-        size_t *argv_lens = calloc(n, sizeof(size_t));
+        char **argv = calloc((size_t)argc_parsed, sizeof(char *));
+        size_t *argv_lens = calloc((size_t)argc_parsed, sizeof(size_t));
         if (!argv || !argv_lens) {
             free(argv);
             free(argv_lens);
             break;
         }
 
-        int ok = 1;
-        for (int i = 0; i < n; i++) {
-            argv[i] = read_bulk(f, &argv_lens[i]);
-            if (!argv[i]) { ok = 0; break; }
+        int record_ok = 1;
+        for (int arg_idx = 0; arg_idx < argc_parsed; arg_idx++) {
+            argv[arg_idx] = read_bulk(file, &argv_lens[arg_idx]);
+            if (!argv[arg_idx]) { record_ok = 0; break; }
         }
-        if (ok) {
+        if (record_ok) {
             /* The first "argv[0]" is the command; track SELECT for db_id */
-            if (n >= 2 && credish_strcasecmp(argv[0], "SELECT") == 0)
+            if (argc_parsed >= 2 && credish_strcasecmp(argv[0], "SELECT") == 0)
                 db_id = atoi(argv[1]);
-            replay_cmd(store, db_id, n, argv, argv_lens);
+            replay_cmd(store, db_id, argc_parsed, argv, argv_lens);
         }
-        for (int i = 0; i < n; i++) free(argv[i]);
+        for (int arg_idx = 0; arg_idx < argc_parsed; arg_idx++) free(argv[arg_idx]);
         free(argv_lens);
         free(argv);
-        if (!ok) break;
+        if (!record_ok) break;
     }
-    fclose(f);
+    fclose(file);
     free(replay_buf);
     return 0;
 }
@@ -324,8 +334,8 @@ void aof_fsync_bg(credish_store *store) {
 }
 
 void aof_reset(credish_store *store) {
-    char path[600];
-    aof_path(path, sizeof(path), store->config.data_dir);
+    char aof_file_path[600];
+    aof_path(aof_file_path, sizeof(aof_file_path), store->config.data_dir);
 
     credish_mutex_lock(&store->aof_lock);
     int was_open = (store->aof_file != NULL);
@@ -334,14 +344,14 @@ void aof_reset(credish_store *store) {
         fclose(store->aof_file);
         store->aof_file = NULL;
     }
-    FILE *trunc = fopen(path, "wb");
-    if (trunc) {
-        credish_fsync_file(trunc);
-        fclose(trunc);
+    FILE *trunc_file = fopen(aof_file_path, "wb");
+    if (trunc_file) {
+        credish_fsync_file(trunc_file);
+        fclose(trunc_file);
     }
     store->aof_last_db = -1;
     if (was_open) {
-        store->aof_file = fopen(path, "ab");
+        store->aof_file = fopen(aof_file_path, "ab");
         if (store->aof_file && store->aof_write_buf)
             setvbuf(store->aof_file, store->aof_write_buf, _IOFBF, AOF_WRITE_BUFFER_SIZE);
     }

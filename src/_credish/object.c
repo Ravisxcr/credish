@@ -39,16 +39,16 @@ credishObject *obj_steal_string(sds str)
     return obj_steal_string_encoded(str, OBJ_ENCODING_RAW);
 }
 
-credishObject *obj_create_string_int(int64_t val)
+credishObject *obj_create_string_int(int64_t int_value)
 {
     credishObject *obj = bufpool_alloc(sizeof(*obj));
     if (!obj)
         return NULL;
     obj->type = OBJ_STRING;
     obj->encoding = OBJ_ENCODING_RAW;
-    char buf[22];
-    int n = snprintf(buf, sizeof(buf), "%lld", (long long)val);
-    obj->ptr = sds_newlen(buf, (size_t)n);
+    char num_buf[22];
+    int formatted_len = snprintf(num_buf, sizeof(num_buf), "%lld", (long long)int_value);
+    obj->ptr = sds_newlen(num_buf, (size_t)formatted_len);
     return obj;
 }
 
@@ -109,10 +109,10 @@ credishObject *obj_create_set(void)
 static void zset_val_free(void *value) { bufpool_free(value, sizeof(double)); }
 static void *zset_val_dup(void *value)
 {
-    double *d = bufpool_alloc(sizeof(double));
-    if (d)
-        *d = *(double *)value;
-    return d;
+    double *score_copy = bufpool_alloc(sizeof(double));
+    if (score_copy)
+        *score_copy = *(double *)value;
+    return score_copy;
 }
 static dict_type zset_dict_type = {
     .hash = dict_hash_sds,
