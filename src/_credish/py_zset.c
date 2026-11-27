@@ -97,17 +97,28 @@ PyObject *py_zadd(PyObject *self, PyObject *args, PyObject *kwargs) {
         return NULL;
     }
 
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     Py_ssize_t member_count = PyDict_Size(mapping);
-    if (member_count == 0) return PyLong_FromLong(0);
+    if (member_count == 0) {
+        credish_release_store(store);
+        return PyLong_FromLong(0);
+    }
     sds *members = calloc((size_t)member_count, sizeof(sds));
     double *scores = calloc((size_t)member_count, sizeof(double));
     if (!members || !scores) {
         free(members); free(scores);
+        credish_release_store(store);
         return PyErr_NoMemory();
     }
 
@@ -120,6 +131,7 @@ PyObject *py_zadd(PyObject *self, PyObject *args, PyObject *kwargs) {
             if (member_sds) sds_free(member_sds);
             for (Py_ssize_t idx = 0; idx < parsed_count; idx++) sds_free(members[idx]);
             free(members); free(scores);
+            credish_release_store(store);
             return NULL;
         }
         members[parsed_count] = member_sds;
@@ -160,6 +172,7 @@ PyObject *py_zadd(PyObject *self, PyObject *args, PyObject *kwargs) {
     }
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     for (Py_ssize_t idx = 0; idx < parsed_count; idx++) sds_free(members[idx]);
     free(members); free(scores);
@@ -202,10 +215,17 @@ static PyObject *py_zrange_common(PyObject *self, PyObject *args, PyObject *kwar
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOii|b", kwlist,
             &handle, &key_obj, &start_idx, &stop_idx, &with_scores))
         return NULL;
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     sds *out_members = NULL;
     double *out_scores = NULL;
@@ -214,8 +234,16 @@ static PyObject *py_zrange_common(PyObject *self, PyObject *args, PyObject *kwar
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *zset_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *zset_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        zset_obj = db_lookup(database, key, key_len);
+    }
     if (zset_obj) {
         if (zset_obj->type != OBJ_ZSET) {
             is_wrong_type = 1;
@@ -254,8 +282,12 @@ static PyObject *py_zrange_common(PyObject *self, PyObject *args, PyObject *kwar
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     if (is_wrong_type || is_oom) {
         for (Py_ssize_t idx = 0; idx < member_count; idx++) sds_free(out_members[idx]);
@@ -281,26 +313,44 @@ static PyObject *py_zrank_common(PyObject *self, PyObject *args, int reverse) {
     (void)self;
     PyObject *handle, *key_obj, *member_obj;
     if (!PyArg_ParseTuple(args, "OOO", &handle, &key_obj, &member_obj)) return NULL;
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
     sds member_sds = pyobj_to_sds(member_obj);
-    if (!member_sds) return NULL;
+    if (!member_sds) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     int member_found = 0;
     int is_wrong_type = 0;
     unsigned long rank_val = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *zset_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *zset_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        zset_obj = db_lookup(database, key, key_len);
+    }
     if (zset_obj) {
         if (zset_obj->type != OBJ_ZSET) {
             is_wrong_type = 1;
         } else {
             zset *zset_ptr = (zset *)zset_obj->ptr;
-            double *score_ptr = dict_fetch_value(zset_ptr->dict, member_sds);
+            double *score_ptr = dict_fetch_value_ro(zset_ptr->dict, member_sds);
             if (score_ptr) {
                 unsigned long one_based_rank = zsl_get_rank(zset_ptr->zsl, *score_ptr, member_sds);
                 rank_val = reverse ? (zset_ptr->zsl->length - one_based_rank) : (one_based_rank - 1);
@@ -308,8 +358,12 @@ static PyObject *py_zrank_common(PyObject *self, PyObject *args, int reverse) {
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     sds_free(member_sds);
     if (is_wrong_type) {
@@ -332,33 +386,55 @@ PyObject *py_zscore(PyObject *self, PyObject *args) {
     (void)self;
     PyObject *handle, *key_obj, *member_obj;
     if (!PyArg_ParseTuple(args, "OOO", &handle, &key_obj, &member_obj)) return NULL;
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
     sds member_sds = pyobj_to_sds(member_obj);
-    if (!member_sds) return NULL;
+    if (!member_sds) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     int member_found = 0;
     int is_wrong_type = 0;
     double score_val = 0.0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *zset_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *zset_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        zset_obj = db_lookup(database, key, key_len);
+    }
     if (zset_obj) {
         if (zset_obj->type != OBJ_ZSET) {
             is_wrong_type = 1;
         } else {
-            double *score_ptr = dict_fetch_value(((zset *)zset_obj->ptr)->dict, member_sds);
+            double *score_ptr = dict_fetch_value_ro(((zset *)zset_obj->ptr)->dict, member_sds);
             if (score_ptr) {
                 score_val = *score_ptr;
                 member_found = 1;
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     sds_free(member_sds);
     if (is_wrong_type) {
@@ -374,20 +450,30 @@ PyObject *py_zrem(PyObject *self, PyObject *args) {
     PyObject *handle, *key_obj, *members_list;
     if (!PyArg_ParseTuple(args, "OOO", &handle, &key_obj, &members_list)) return NULL;
     if (!PyList_Check(members_list)) { PyErr_SetString(PyExc_TypeError, "expected list"); return NULL; }
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     Py_ssize_t member_count = PyList_GET_SIZE(members_list);
     sds *members = member_count > 0 ? calloc((size_t)member_count, sizeof(sds)) : NULL;
-    if (member_count > 0 && !members)
+    if (member_count > 0 && !members) {
+        credish_release_store(store);
         return PyErr_NoMemory();
+    }
     for (Py_ssize_t idx = 0; idx < member_count; idx++) {
         members[idx] = pyobj_to_sds(PyList_GET_ITEM(members_list, idx));
         if (!members[idx]) {
             for (Py_ssize_t prev_idx = 0; prev_idx < idx; prev_idx++) sds_free(members[prev_idx]);
             free(members);
+            credish_release_store(store);
             return NULL;
         }
     }
@@ -411,10 +497,13 @@ PyObject *py_zrem(PyObject *self, PyObject *args) {
                     aof_log(store, database->id, "ZREM", 2, aof_argv, aof_lens);
                 }
             }
+            if (removed_count > 0 && zset_ptr->zsl->length == 0)
+                db_del(database, key, key_len, store);
         }
     }
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     for (Py_ssize_t idx = 0; idx < member_count; idx++) sds_free(members[idx]);
     free(members);
@@ -430,25 +519,44 @@ PyObject *py_zcard(PyObject *self, PyObject *args) {
     (void)self;
     PyObject *handle, *key_obj;
     if (!PyArg_ParseTuple(args, "OO", &handle, &key_obj)) return NULL;
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     size_t zset_size = 0;
     int is_wrong_type = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *zset_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *zset_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        zset_obj = db_lookup(database, key, key_len);
+    }
     if (zset_obj) {
         if (zset_obj->type != OBJ_ZSET)
             is_wrong_type = 1;
         else
             zset_size = ((zset *)zset_obj->ptr)->zsl->length;
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     if (is_wrong_type) {
         PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
@@ -468,10 +576,17 @@ PyObject *py_zrangebyscore(PyObject *self, PyObject *args, PyObject *kwargs) {
     double min_score, max_score;
     if (!zset_score_from_py(min_obj, &min_score) || !zset_score_from_py(max_obj, &max_score))
         return NULL;
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     sds *out_members = NULL;
     double *out_scores = NULL;
@@ -480,8 +595,16 @@ PyObject *py_zrangebyscore(PyObject *self, PyObject *args, PyObject *kwargs) {
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *zset_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *zset_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        zset_obj = db_lookup(database, key, key_len);
+    }
     if (zset_obj) {
         if (zset_obj->type != OBJ_ZSET) {
             is_wrong_type = 1;
@@ -508,8 +631,12 @@ PyObject *py_zrangebyscore(PyObject *self, PyObject *args, PyObject *kwargs) {
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     if (is_wrong_type || is_oom) {
         for (Py_ssize_t idx = 0; idx < member_count; idx++) sds_free(out_members[idx]);
@@ -529,12 +656,22 @@ PyObject *py_zincrby(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "OOOO", &handle, &key_obj, &amount_obj, &member_obj)) return NULL;
     double amount;
     if (!zset_score_from_py(amount_obj, &amount)) return NULL;
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
     char *key; int key_len;
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
-    credish_db *database = credish_get_db(handle, store); if (!database) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
+    credish_db *database = credish_get_db(handle, store);
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
     sds member_sds = pyobj_to_sds(member_obj);
-    if (!member_sds) return NULL;
+    if (!member_sds) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     double new_score = 0.0;
     int is_wrong_type = 0;
@@ -569,6 +706,7 @@ PyObject *py_zincrby(PyObject *self, PyObject *args) {
     }
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     sds_free(member_sds);
     if (is_wrong_type) {

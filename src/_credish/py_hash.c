@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 
 /*
  * Hash *values* (never fields/keys) carry a 1-byte type tag ahead of their
@@ -181,8 +182,9 @@ static int hash_apply_fields(credish_store *store, PyObject *handle, char *key, 
     if (!database)
         return -1;
 
-    const char **aof_argv = store->aof_file ? malloc((size_t)(1 + 2 * field_count) * sizeof(char *)) : NULL;
-    size_t *aof_lens = store->aof_file ? malloc((size_t)(1 + 2 * field_count) * sizeof(size_t)) : NULL;
+    int aof_enabled = (store->config.persist_mode == PERSIST_AOF || store->config.persist_mode == PERSIST_HYBRID);
+    const char **aof_argv = aof_enabled ? malloc((size_t)(1 + 2 * field_count) * sizeof(char *)) : NULL;
+    size_t *aof_lens = aof_enabled ? malloc((size_t)(1 + 2 * field_count) * sizeof(size_t)) : NULL;
     if (aof_argv && aof_lens)
     {
         aof_argv[0] = key;
@@ -274,13 +276,16 @@ PyObject *py_hset(PyObject *self, PyObject *args, PyObject *kwargs)
         return NULL;
     }
 
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     sds *fields, *values;
     Py_ssize_t field_count;
@@ -288,9 +293,15 @@ PyObject *py_hset(PyObject *self, PyObject *args, PyObject *kwargs)
     if (has_mapping)
     {
         if (mapping_to_sds_pairs(mapping, &fields, &values, &field_count) != 0)
+        {
+            credish_release_store(store);
             return NULL;
+        }
         if (field_count == 0)
+        {
+            credish_release_store(store);
             return PyLong_FromLong(0);
+        }
     }
     else
     {
@@ -300,6 +311,7 @@ PyObject *py_hset(PyObject *self, PyObject *args, PyObject *kwargs)
         {
             free(fields);
             free(values);
+            credish_release_store(store);
             return PyErr_NoMemory();
         }
         sds field_sds = pyobj_to_sds(field_obj);
@@ -312,6 +324,7 @@ PyObject *py_hset(PyObject *self, PyObject *args, PyObject *kwargs)
                 sds_free(value_sds);
             free(fields);
             free(values);
+            credish_release_store(store);
             return NULL;
         }
         fields[0] = field_sds;
@@ -321,6 +334,7 @@ PyObject *py_hset(PyObject *self, PyObject *args, PyObject *kwargs)
 
     int added_count = 0;
     int apply_status = hash_apply_fields(store, handle, key, key_len, fields, values, field_count, &added_count);
+    credish_release_store(store);
 
     free_sds_array(fields, field_count);
     free_sds_array(values, field_count);
@@ -341,7 +355,7 @@ PyObject *py_hget(PyObject *self, PyObject *args, PyObject *kwargs)
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOO|O", kwlist,
                                      &handle, &key_obj, &field_obj, &native_obj))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     int native;
@@ -352,15 +366,22 @@ PyObject *py_hget(PyObject *self, PyObject *args, PyObject *kwargs)
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
     sds field_sds = pyobj_to_sds(field_obj);
     if (!field_sds)
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     credish_db *database = credish_get_db(handle, store);
     if (!database)
     {
         sds_free(field_sds);
+        credish_release_store(store);
         return NULL;
     }
 
@@ -369,15 +390,24 @@ PyObject *py_hget(PyObject *self, PyObject *args, PyObject *kwargs)
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *hash_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *hash_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired)
+    {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        hash_obj = db_lookup(database, key, key_len);
+    }
     if (hash_obj)
     {
         if (hash_obj->type != OBJ_HASH)
             is_wrong_type = 1;
         else
         {
-            sds value_sds = dict_fetch_value((dict *)hash_obj->ptr, field_sds);
+            sds value_sds = dict_fetch_value_ro((dict *)hash_obj->ptr, field_sds);
             if (value_sds)
             {
                 value_copy = sds_dup(value_sds);
@@ -386,8 +416,12 @@ PyObject *py_hget(PyObject *self, PyObject *args, PyObject *kwargs)
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     sds_free(field_sds);
 
@@ -417,22 +451,32 @@ PyObject *py_hmset(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_TypeError, "mapping must be a dict");
         return NULL;
     }
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     sds *fields, *values;
     Py_ssize_t field_count;
     if (mapping_to_sds_pairs(mapping, &fields, &values, &field_count) != 0)
+    {
+        credish_release_store(store);
         return NULL;
+    }
     if (field_count == 0)
+    {
+        credish_release_store(store);
         Py_RETURN_TRUE;
+    }
 
     int apply_status = hash_apply_fields(store, handle, key, key_len, fields, values, field_count, NULL);
+    credish_release_store(store);
 
     free_sds_array(fields, field_count);
     free_sds_array(values, field_count);
@@ -458,7 +502,7 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
         PyErr_SetString(PyExc_TypeError, "expected list");
         return NULL;
     }
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     int native;
@@ -469,12 +513,18 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     Py_ssize_t field_count = PyList_GET_SIZE(fields_list);
     sds *fields = field_count ? calloc((size_t)field_count, sizeof(sds)) : NULL;
     if (field_count && !fields)
+    {
+        credish_release_store(store);
         return PyErr_NoMemory();
+    }
     for (Py_ssize_t idx = 0; idx < field_count; idx++)
     {
         fields[idx] = pyobj_to_sds(PyList_GET_ITEM(fields_list, idx));
@@ -482,6 +532,7 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
         {
             free_sds_array(fields, idx);
             free(fields);
+            credish_release_store(store);
             return NULL;
         }
     }
@@ -491,6 +542,7 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
     {
         free_sds_array(fields, field_count);
         free(fields);
+        credish_release_store(store);
         return NULL;
     }
 
@@ -499,6 +551,7 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
     {
         free_sds_array(fields, field_count);
         free(fields);
+        credish_release_store(store);
         return PyErr_NoMemory();
     }
 
@@ -506,8 +559,17 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *hash_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *hash_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired)
+    {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        hash_obj = db_lookup(database, key, key_len);
+    }
     if (hash_obj && hash_obj->type != OBJ_HASH)
     {
         is_wrong_type = 1;
@@ -517,7 +579,7 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
         dict *hash_dict = (dict *)hash_obj->ptr;
         for (Py_ssize_t idx = 0; idx < field_count; idx++)
         {
-            sds value_sds = dict_fetch_value(hash_dict, fields[idx]);
+            sds value_sds = dict_fetch_value_ro(hash_dict, fields[idx]);
             if (value_sds)
             {
                 value_copies[idx] = sds_dup(value_sds);
@@ -529,8 +591,12 @@ PyObject *py_hmget(PyObject *self, PyObject *args, PyObject *kwargs)
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     free_sds_array(fields, field_count);
     free(fields);
@@ -592,18 +658,24 @@ PyObject *py_hdel(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_TypeError, "expected list");
         return NULL;
     }
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     Py_ssize_t field_count = PyList_GET_SIZE(fields_list);
     sds *fields = field_count ? calloc((size_t)field_count, sizeof(sds)) : NULL;
     if (field_count && !fields)
+    {
+        credish_release_store(store);
         return PyErr_NoMemory();
+    }
     for (Py_ssize_t idx = 0; idx < field_count; idx++)
     {
         fields[idx] = pyobj_to_sds(PyList_GET_ITEM(fields_list, idx));
@@ -611,6 +683,7 @@ PyObject *py_hdel(PyObject *self, PyObject *args)
         {
             free_sds_array(fields, idx);
             free(fields);
+            credish_release_store(store);
             return NULL;
         }
     }
@@ -620,11 +693,13 @@ PyObject *py_hdel(PyObject *self, PyObject *args)
     {
         free_sds_array(fields, field_count);
         free(fields);
+        credish_release_store(store);
         return NULL;
     }
 
-    const char **aof_argv = (field_count > 0 && store->aof_file) ? malloc((size_t)(1 + field_count) * sizeof(char *)) : NULL;
-    size_t *aof_lens = (field_count > 0 && store->aof_file) ? malloc((size_t)(1 + field_count) * sizeof(size_t)) : NULL;
+    int aof_enabled = (store->config.persist_mode == PERSIST_AOF || store->config.persist_mode == PERSIST_HYBRID);
+    const char **aof_argv = (field_count > 0 && aof_enabled) ? malloc((size_t)(1 + field_count) * sizeof(char *)) : NULL;
+    size_t *aof_lens = (field_count > 0 && aof_enabled) ? malloc((size_t)(1 + field_count) * sizeof(size_t)) : NULL;
     Py_ssize_t removed_count = 0;
     int removed_total = 0;
     int is_wrong_type = 0;
@@ -661,10 +736,13 @@ PyObject *py_hdel(PyObject *self, PyObject *args)
             }
             if (removed_count > 0 && aof_argv && aof_lens)
                 aof_log(store, database->id, "HDEL", (int)(1 + removed_count), aof_argv, aof_lens);
+            if (removed_count > 0 && dict_size(hash_dict) == 0)
+                db_del(database, key, key_len, store);
         }
     }
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     free(aof_argv);
     free(aof_lens);
@@ -685,35 +763,57 @@ PyObject *py_hexists(PyObject *self, PyObject *args)
     PyObject *handle, *key_obj, *field_obj;
     if (!PyArg_ParseTuple(args, "OOO", &handle, &key_obj, &field_obj))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
     credish_db *database = credish_get_db(handle, store);
     if (!database)
+    {
+        credish_release_store(store);
         return NULL;
+    }
     sds field_sds = pyobj_to_sds(field_obj);
     if (!field_sds)
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     int field_exists = 0;
     int is_wrong_type = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *hash_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *hash_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired)
+    {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        hash_obj = db_lookup(database, key, key_len);
+    }
     if (hash_obj)
     {
         if (hash_obj->type != OBJ_HASH)
             is_wrong_type = 1;
         else
-            field_exists = dict_find((dict *)hash_obj->ptr, field_sds) != NULL;
+            field_exists = dict_find_ro((dict *)hash_obj->ptr, field_sds) != NULL;
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     sds_free(field_sds);
 
@@ -735,7 +835,7 @@ PyObject *py_hgetall(PyObject *self, PyObject *args, PyObject *kwargs)
     PyObject *native_obj = NULL;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|O", kwlist, &handle, &key_obj, &native_obj))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     int native;
@@ -746,10 +846,16 @@ PyObject *py_hgetall(PyObject *self, PyObject *args, PyObject *kwargs)
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
     credish_db *database = credish_get_db(handle, store);
     if (!database)
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     sds *out_keys = NULL;
     sds *out_vals = NULL;
@@ -758,8 +864,17 @@ PyObject *py_hgetall(PyObject *self, PyObject *args, PyObject *kwargs)
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *hash_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *hash_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired)
+    {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        hash_obj = db_lookup(database, key, key_len);
+    }
     if (hash_obj)
     {
         if (hash_obj->type != OBJ_HASH)
@@ -780,37 +895,34 @@ PyObject *py_hgetall(PyObject *self, PyObject *args, PyObject *kwargs)
                 }
                 else
                 {
-                    dict_iterator *dict_iter = dict_iter_new(hash_dict);
-                    if (!dict_iter)
+                    dict_iterator dict_iter;
+                    dict_iter_init_ro(&dict_iter, hash_dict);
+                    dict_entry *entry;
+                    while ((entry = dict_iter_next(&dict_iter)))
                     {
-                        is_oom = 1;
-                    }
-                    else
-                    {
-                        dict_entry *entry;
-                        while ((entry = dict_iter_next(dict_iter)))
+                        sds key_dup = sds_dup((sds)entry->key);
+                        sds val_dup = sds_dup((sds)entry->v.val);
+                        if (!key_dup || !val_dup)
                         {
-                            sds key_dup = sds_dup((sds)entry->key);
-                            sds val_dup = sds_dup((sds)entry->v.val);
-                            if (!key_dup || !val_dup)
-                            {
-                                sds_free(key_dup);
-                                sds_free(val_dup);
-                                is_oom = 1;
-                                break;
-                            }
-                            out_keys[entry_count] = key_dup;
-                            out_vals[entry_count] = val_dup;
-                            entry_count++;
+                            sds_free(key_dup);
+                            sds_free(val_dup);
+                            is_oom = 1;
+                            break;
                         }
-                        dict_iter_free(dict_iter);
+                        out_keys[entry_count] = key_dup;
+                        out_vals[entry_count] = val_dup;
+                        entry_count++;
                     }
                 }
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     if (is_wrong_type || is_oom)
     {
@@ -866,8 +978,17 @@ static PyObject *hash_collect(credish_store *store, PyObject *handle, char *key,
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *hash_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *hash_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired)
+    {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        hash_obj = db_lookup(database, key, key_len);
+    }
     if (hash_obj)
     {
         if (hash_obj->type != OBJ_HASH)
@@ -887,32 +1008,28 @@ static PyObject *hash_collect(credish_store *store, PyObject *handle, char *key,
                 }
                 else
                 {
-                    dict_iterator *dict_iter = dict_iter_new(hash_dict);
-                    if (!dict_iter)
+                    dict_iterator dict_iter;
+                    dict_iter_init_ro(&dict_iter, hash_dict);
+                    dict_entry *entry;
+                    while ((entry = dict_iter_next(&dict_iter)))
                     {
-                        is_oom = 1;
-                    }
-                    else
-                    {
-                        dict_entry *entry;
-                        while ((entry = dict_iter_next(dict_iter)))
+                        sds src_sds = want_values ? (sds)entry->v.val : (sds)entry->key;
+                        sds dup_sds = sds_dup(src_sds);
+                        if (!dup_sds)
                         {
-                            sds src_sds = want_values ? (sds)entry->v.val : (sds)entry->key;
-                            sds dup_sds = sds_dup(src_sds);
-                            if (!dup_sds)
-                            {
-                                is_oom = 1;
-                                break;
-                            }
-                            items[item_count++] = dup_sds;
+                            is_oom = 1;
+                            break;
                         }
-                        dict_iter_free(dict_iter);
+                        items[item_count++] = dup_sds;
                     }
                 }
             }
         }
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
     if (is_wrong_type || is_oom)
@@ -962,7 +1079,7 @@ PyObject *py_hkeys(PyObject *self, PyObject *args, PyObject *kwargs)
     PyObject *native_obj = NULL;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|O", kwlist, &handle, &key_obj, &native_obj))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     int native;
@@ -973,8 +1090,13 @@ PyObject *py_hkeys(PyObject *self, PyObject *args, PyObject *kwargs)
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
-    return hash_collect(store, handle, key, key_len, 0, native);
+    }
+    PyObject *result = hash_collect(store, handle, key, key_len, 0, native);
+    credish_release_store(store);
+    return result;
 }
 
 PyObject *py_hvals(PyObject *self, PyObject *args, PyObject *kwargs)
@@ -985,7 +1107,7 @@ PyObject *py_hvals(PyObject *self, PyObject *args, PyObject *kwargs)
     PyObject *native_obj = NULL;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|O", kwlist, &handle, &key_obj, &native_obj))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     int native;
@@ -996,8 +1118,13 @@ PyObject *py_hvals(PyObject *self, PyObject *args, PyObject *kwargs)
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
-    return hash_collect(store, handle, key, key_len, 1, native);
+    }
+    PyObject *result = hash_collect(store, handle, key, key_len, 1, native);
+    credish_release_store(store);
+    return result;
 }
 
 PyObject *py_hlen(PyObject *self, PyObject *args)
@@ -1006,24 +1133,39 @@ PyObject *py_hlen(PyObject *self, PyObject *args)
     PyObject *handle, *key_obj;
     if (!PyArg_ParseTuple(args, "OO", &handle, &key_obj))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
     char *key;
     int key_len;
     if (!decode_key(key_obj, &key, &key_len))
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     credish_db *database = credish_get_db(handle, store);
     if (!database)
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     size_t hash_len = 0;
     int is_wrong_type = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-    credishObject *hash_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *hash_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired)
+    {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        hash_obj = db_lookup(database, key, key_len);
+    }
     if (hash_obj)
     {
         if (hash_obj->type != OBJ_HASH)
@@ -1031,8 +1173,12 @@ PyObject *py_hlen(PyObject *self, PyObject *args)
         else
             hash_len = dict_size((dict *)hash_obj->ptr);
     }
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+    credish_release_store(store);
 
     if (is_wrong_type)
     {
@@ -1066,6 +1212,7 @@ PyObject *py_hincrby(PyObject *self, PyObject *args)
     long long int_val = 0;
     int is_wrong_type = 0;
     int is_bad_int = 0;
+    int is_overflow = 0;
     int is_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
@@ -1093,41 +1240,47 @@ PyObject *py_hincrby(PyObject *self, PyObject *args)
             /* Skip the 1-byte encoding tag ahead of the payload. */
             size_t value_len = SDS_LEN(existing_sds);
             size_t payload_len = value_len > 0 ? value_len - 1 : 0;
-            const char *payload = existing_sds + 1;
-            char num_buf[64];
-            size_t copy_len = payload_len < 63 ? payload_len : 63;
-            memcpy(num_buf, payload, copy_len);
-            num_buf[copy_len] = '\0';
-            char *parse_end;
-            int_val = strtoll(num_buf, &parse_end, 10);
-            if (*parse_end != '\0')
+            const char *payload = value_len > 0 ? existing_sds + 1 : "";
+            int parse_rc = parse_strict_llong(payload, payload_len, &int_val);
+            if (parse_rc == 0)
                 is_bad_int = 1;
+            else if (parse_rc < 0)
+                is_overflow = 1;
         }
-        if (!is_bad_int)
+        if (!is_bad_int && !is_overflow)
         {
-            int_val += amount;
-            char result_buf[24];
-            int result_len = snprintf(result_buf, sizeof(result_buf), "%lld", int_val);
-            sds new_tagged_val = sds_newlen(NULL, (size_t)result_len + 1);
-            if (!new_tagged_val)
+            if ((amount > 0 && int_val > LLONG_MAX - amount) ||
+                (amount < 0 && int_val < LLONG_MIN - amount))
             {
-                is_oom = 1;
+                is_overflow = 1;
             }
             else
             {
-                new_tagged_val[0] = (char)OBJ_ENCODING_INT;
-                memcpy(new_tagged_val + 1, result_buf, (size_t)result_len);
-                dict_replace(hash_dict, field_sds, new_tagged_val);
-                const char *aof_argv[] = {key, field_sds, new_tagged_val};
-                size_t aof_lens[] = {(size_t)key_len, SDS_LEN(field_sds), SDS_LEN(new_tagged_val)};
-                aof_log(store, database->id, "HSET", 3, aof_argv, aof_lens);
-                sds_free(new_tagged_val);
+                int_val += amount;
+                char result_buf[24];
+                int result_len = snprintf(result_buf, sizeof(result_buf), "%lld", int_val);
+                sds new_tagged_val = sds_newlen(NULL, (size_t)result_len + 1);
+                if (!new_tagged_val)
+                {
+                    is_oom = 1;
+                }
+                else
+                {
+                    new_tagged_val[0] = (char)OBJ_ENCODING_INT;
+                    memcpy(new_tagged_val + 1, result_buf, (size_t)result_len);
+                    dict_replace(hash_dict, field_sds, new_tagged_val);
+                    const char *aof_argv[] = {key, field_sds, new_tagged_val};
+                    size_t aof_lens[] = {(size_t)key_len, SDS_LEN(field_sds), SDS_LEN(new_tagged_val)};
+                    aof_log(store, database->id, "HSET", 3, aof_argv, aof_lens);
+                    sds_free(new_tagged_val);
+                }
             }
         }
     }
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
+    credish_release_store(store);
     sds_free(field_sds);
 
     if (is_wrong_type)
@@ -1138,6 +1291,11 @@ PyObject *py_hincrby(PyObject *self, PyObject *args)
     if (is_bad_int)
     {
         PyErr_SetString(PyExc_ValueError, "hash value is not an integer");
+        return NULL;
+    }
+    if (is_overflow)
+    {
+        PyErr_SetString(PyExc_OverflowError, "increment or decrement would overflow");
         return NULL;
     }
     if (is_oom)

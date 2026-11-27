@@ -21,37 +21,38 @@ Common error behavior:
   from `credish` but is not currently raised by any operation — it is reserved
   for a future error-type pass.
 - `set(..., nx=True, xx=True)` raises `DataError`.
+- `set(..., ex=..., px=...)` raises `DataError`, and non-positive `ex`/`px`
+  values (`<= 0`) raise `DataError`.
 - `select()` and the `db=` constructor argument raise `DataError` for a
   non-integer database index and `ValueError` for an integer outside `0..15`.
-- `incrby()` raises `TypeError` if `amount` is not an integer, and `ValueError`
-  if the currently stored value is not integer-like.
+- `incrby()` and `hincrby()` raise `TypeError` if `amount` is not an integer,
+  `ValueError` if the currently stored value is not a base-10 integer, and
+  `OverflowError` on signed 64-bit integer overflow.
+- Operations on a closed `CredishClient` (and any `session()` sharing it) raise
+  `ValueError`.
 
-## Wrapper-Only Methods
+## Unimplemented Methods
 
-Some `CredishClient` methods are already present in Python as part of the
-planned Redis-compatible API, but their corresponding C extension methods are
-not currently exported.
+Some `CredishClient` methods are present in Python as part of the planned
+Redis-compatible API, but raise `NotImplementedError` when called:
 
-Wrapper-only string/counter methods:
+Unimplemented string methods:
 
 ```text
-getset, setnx, setex, psetex, mset, mget, append, strlen, incr, decr, decrby
+getset, mset, mget, append, strlen
 ```
 
-Wrapper-only list methods:
+Unimplemented list methods:
 
 ```text
 lpop, rpop, lindex, lset, lrem, ltrim
 ```
 
-Wrapper-only key-space methods:
+Unimplemented key-space methods:
 
 ```text
 keys
 ```
-
-Calling these methods in the current build will raise `AttributeError` from
-`credish._credish`.
 
 ## Planned Set Commands
 
@@ -69,17 +70,14 @@ sadd, srem, smembers, sismember, scard, sunion, sinter, sdiff
 
 ## Current Limitations
 
-- The set command group is planned but not currently implemented in the C
-  extension.
-- Several Redis string/list/counter/key-space wrappers exist in Python before
-  their C extension counterparts (see [Wrapper-Only Methods](#wrapper-only-methods)).
+- The set command group is planned and currently raises `NotImplementedError`.
+- Several planned string/list/key-space methods exist in Python and raise
+  `NotImplementedError` (see [Unimplemented Methods](#unimplemented-methods)).
 - This is an in-process cache, not a network Redis server.
 - Credish builds on Linux and macOS with a POSIX-thread-capable C compiler,
   and on Windows using native threading APIs (`SRWLOCK`, `CRITICAL_SECTION`,
   `_beginthreadex`) behind the same internal interface — see
   [Internals: Architecture](internals.md#architecture).
-- The AOF `everysec` fsync policy is not currently wired to a periodic timer,
-  so it behaves like `no` until a background flush is added.
 - The integer-optimised `intset` encoding exists in the C source but is not
   yet used by `OBJ_SET` storage or the persistence formats.
 - Redis compatibility focuses on common command semantics, not complete Redis

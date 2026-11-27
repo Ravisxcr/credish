@@ -131,6 +131,15 @@ static inline void credish_fsync_parent_dir(const char *path) {
     (void)path;
 }
 
+static inline int credish_truncate_file(const char *path, long long size) {
+    int fd = -1;
+    if (_sopen_s(&fd, path, _O_RDWR | _O_BINARY, _SH_DENYNO, 0) != 0 || fd < 0)
+        return -1;
+    int rc = _chsize_s(fd, size) == 0 ? 0 : -1;
+    _close(fd);
+    return rc;
+}
+
 #else
 #include <fcntl.h>
 #include <pthread.h>
@@ -189,6 +198,14 @@ static inline void credish_fsync_parent_dir(const char *path) {
         (void)fsync(fd);
         close(fd);
     }
+}
+
+static inline int credish_truncate_file(const char *path, long long size) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    int rc = ftruncate(fd, (off_t)size);
+    close(fd);
+    return rc;
 }
 #endif
 

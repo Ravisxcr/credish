@@ -212,9 +212,10 @@ client.incrby("counter", -3) # 12
 
 ### Convenience String Wrappers
 
-`CredishClient` also exposes `incr()`, `decr()`, and `decrby()` as Python-level
-convenience methods over the C command set. See
-[Errors and Limitations](errors-and-limitations.md) for wrapper-only methods.
+`CredishClient` also exposes `incr()`, `decr()`, `decrby()`, `setnx()`,
+`setex()`, and `psetex()` as Python-level wrappers over `incrby()` and `set()`.
+Unimplemented wrapper methods raise `NotImplementedError` — see
+[Errors and Limitations](errors-and-limitations.md).
 
 ## List Commands
 

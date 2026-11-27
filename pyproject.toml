@@ -32,7 +32,7 @@ Documentation = "https://github.com/Ravisxcr/credish/tree/main/docs"
 Issues = "https://github.com/Ravisxcr/credish/issues"
 
 [project.optional-dependencies]
-dev = ["cibuildwheel", "pytest", "pytest-timeout"]
+dev = ["cibuildwheel", "pytest", "pytest-timeout", "setuptools", "wheel"]
 
 [tool.setuptools.packages.find]
 where = ["."]

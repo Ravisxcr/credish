@@ -16,22 +16,17 @@ Persistence files are created under `data_dir`: a binary snapshot at
 `credish.aof` (used by `aof`/`hybrid`).
 
 `save_interval` (default `300` seconds, passed to the `CredishClient`
-constructor) is stored on the config but is not currently enforced by any
-background timer — there is no autosave loop. RDB snapshots are written only
-when you call `save()`/`bgsave()` explicitly, or automatically once when the
-store is closed (in `rdb`/`hybrid` mode). Don't rely on it to bound how much
-data you could lose in `rdb` mode; call `save()`/`bgsave()` on your own
-schedule if you need that guarantee, or use `aof`/`hybrid` mode instead.
+constructor) controls automatic periodic RDB snapshots driven by the background
+sweep thread when running in `rdb` or `hybrid` mode. Setting `save_interval=0`
+disables periodic background saves (leaving explicit `save()`/`bgsave()` calls
+and the final RDB snapshot on `close()`).
 
 ### Hybrid Mode Behavior
 
-`hybrid` mode is not a classic "RDB base + AOF delta" load: on startup, a
-`hybrid` store replays `credish.aof` only — it does not also load
-`credish.rdb`. The RDB snapshot is written on `save()`/`bgsave()` and once
-more automatically when the store closes, but it is not consulted when
-reopening. In practice this means `hybrid` behaves like `aof` mode for
-durability and recovery, with an RDB file kept alongside as a snapshot rather
-than as the load source.
+`hybrid` mode loads the `credish.rdb` base snapshot first (when present) and
+then replays `credish.aof` deltas on startup. Writes continue to append to
+`credish.aof`, while periodic/manual `save()`/`bgsave()` calls and `close()`
+refresh `credish.rdb`.
 
 ## RDB Example
 
@@ -70,7 +65,7 @@ writes are flushed to disk:
 | Mode | Behavior |
 | --- | --- |
 | `AOF_FSYNC.ALWAYS` | Flush after every appended command. Safest, slowest. |
-| `AOF_FSYNC.EVERYSEC` | Intended to flush about once per second in the background. In the current build nothing drives that timer yet, so this behaves like `no` — flushing is left to the OS/libc buffering. |
+| `AOF_FSYNC.EVERYSEC` | Flushed roughly once per second in the background by `aof_fsync_bg()`. |
 | `AOF_FSYNC.NO` | Let the OS decide when to flush. |
 
 ```python
@@ -80,32 +75,18 @@ with CredishClient(persistence=PERSISTENCE.AOF, aof_fsync=AOF_FSYNC.ALWAYS) as c
     client.set("critical", "value")
 ```
 
-If you need durability guarantees under `everysec`/`no`, call `save()` (RDB
-mode) or rely on a clean `close()`, which flushes the AOF file handle.
+Calling `close()` flushes and closes the AOF file handle cleanly.
 
-### What the AOF Actually Logs
+### What the AOF Logs
 
-Only some mutating commands are currently appended to `credish.aof`: `SET`
-(value and encoding, but see below), `INCRBY`, `LPUSH`, `RPUSH`, `ZADD`, and
-`ZREM`. `DEL`, `EXPIRE`, `PEXPIRE`, `PERSIST`, and `FLUSHDB` are **not**
-appended, even though the AOF replay dispatcher understands their record
-format (that code path is currently unreachable, since nothing writes those
-records).
-
-In practice, under pure `aof` mode — and under `hybrid` mode, which loads
-only from the AOF on startup (see above) — a reload after restart can:
-
-- resurrect keys that were `delete()`d or wiped with `flushdb()` before the
-  last write to that key,
-- silently drop TTLs, since `expire()`/`pexpire()`/`persist()` are never
-  logged and `set(..., ex=...)`/`set(..., px=...)` logs only the value, not
-  the expiry.
-
-`save()`/`bgsave()` (RDB) are not affected — they serialize whatever is
-currently in memory, including current TTLs and the effect of any deletes or
-`flushdb()` calls. If you need expiry or deletions to survive a restart, use
-`rdb` mode (or call `save()` explicitly before shutdown in `hybrid` mode)
-rather than relying on the AOF replay.
+Mutating commands across strings (`SET` including `FMT` type metadata and
+absolute expiry deadlines, `INCRBY`), lists (`LPUSH`, `RPUSH`), hashes
+(`HSET`, `HDEL`), sorted sets (`ZADD`, `ZREM`), key/expiry commands (`DEL`,
+`EXPIRE`, `PEXPIRE`, `PERSIST`), and store/database operations (`SELECT`,
+`FLUSHDB`) are appended to `credish.aof` and replayed on startup. If a crash
+leaves a truncated or corrupted partial record at the end of `credish.aof`,
+startup replays all complete records up to that point and truncates the corrupt
+tail.
 
 ## Expiry and TTL
 

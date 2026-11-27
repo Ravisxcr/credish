@@ -520,13 +520,29 @@ static void *bgsave_fn(void *arg) {
     credish_rwlock_wrlock(&store->lock);
     rdb_save(store);
     credish_rwlock_wrunlock(&store->lock);
+
+    credish_mutex_lock(&store->lifecycle_lock);
+    store->bgsave_active = 0;
+    credish_mutex_unlock(&store->lifecycle_lock);
     return NULL;
 }
 
 int rdb_bgsave(credish_store *store) {
-    credish_thread_t t;
-    if (credish_thread_create(&t, bgsave_fn, store) != 0)
+    credish_mutex_lock(&store->lifecycle_lock);
+    if (store->closing || store->bgsave_active) {
+        credish_mutex_unlock(&store->lifecycle_lock);
         return -1;
-    credish_thread_detach(t);
+    }
+    store->bgsave_active = 1;
+    credish_mutex_unlock(&store->lifecycle_lock);
+
+    credish_thread_t bg_thread;
+    if (credish_thread_create(&bg_thread, bgsave_fn, store) != 0) {
+        credish_mutex_lock(&store->lifecycle_lock);
+        store->bgsave_active = 0;
+        credish_mutex_unlock(&store->lifecycle_lock);
+        return -1;
+    }
+    credish_thread_detach(bg_thread);
     return 0;
 }

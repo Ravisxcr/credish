@@ -208,6 +208,12 @@ class CredishClient:
     ) -> Optional[bool]:
         if nx and xx:
             raise DataError("SET: nx and xx are mutually exclusive")
+        if ex is not None and px is not None:
+            raise DataError("SET: ex and px are mutually exclusive")
+        if ex is not None and ex <= 0:
+            raise DataError("SET: ex must be a positive integer")
+        if px is not None and px <= 0:
+            raise DataError("SET: px must be a positive integer")
         value_encoding = _ValueEncoding.RAW
         stored_value = value
         if isinstance(value, str):

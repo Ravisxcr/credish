@@ -36,6 +36,12 @@ typedef struct credish_store {
     credish_mutex_t  sweep_lock;
     int       sweep_thread_started;
     int       sweep_running;
+
+    /* Lifecycle synchronization */
+    credish_mutex_t lifecycle_lock;
+    int       closing;
+    int       active_ops;
+    int       bgsave_active;
 } credish_store;
 
 credish_store *store_open(const credish_config *config);
@@ -44,6 +50,7 @@ void           store_close(credish_store *store);
 /* Internal db access (caller holds lock) */
 credish_db    *store_select_db(credish_store *store, int db_id);
 credishObject *db_lookup(credish_db *database, const char *key, int key_len);
+credishObject *db_lookup_ro(const credish_db *database, const char *key, int key_len, int *expired_out);
 credishObject *db_lookup_write(credish_db *database, const char *key, int key_len);
 int            db_set(credish_db *database, const char *key, int key_len,
                       credishObject *value, credish_store *store);

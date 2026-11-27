@@ -126,11 +126,12 @@ Implemented command groups include:
 | --- | --- |
 | Server | `ping`, `flushdb`, `dbsize`, `select`, `save`, `bgsave` |
 | Keys and expiry | `delete`, `exists`, `expire`, `pexpire`, `persist`, `ttl`, `pttl`, `type` |
-| Strings | `set`, `get`, `incr`, `incrby`, `decr`, `decrby` |
+| Strings | `set`, `get`, `setnx`, `setex`, `psetex`, `incr`, `incrby`, `decr`, `decrby` |
+| Hashes | `hset`, `hget`, `hmset`, `hmget`, `hdel`, `hexists`, `hgetall`, `hkeys`, `hvals`, `hlen`, `hincrby` |
 | Lists | `lpush`, `rpush`, `lrange`, `llen` |
 | Sorted sets | `zadd`, `zrange`, `zrevrange`, `zrank`, `zrevrank`, `zscore`, `zrem`, `zcard`, `zrangebyscore`, `zincrby` |
 
-Some Python wrapper methods are present ahead of their C extension exports. See
+Some planned Python wrapper methods (such as `mget`, `mset`, `keys`, `lpop`/`rpop`, and the set commands) raise `NotImplementedError` until implemented. See
 [Errors and Limitations](https://github.com/Ravisxcr/credish/blob/main/docs/errors-and-limitations.md) for the current gaps.
 
 ## Persistence
@@ -154,10 +155,10 @@ workflows.
 
 Current limitations:
 
-- Hash and set command groups are planned but not currently implemented in the C
-  extension.
-- Several Redis string and list wrappers exist in Python before their C
-  extension counterparts.
+- The set command group and several Redis string/list/key-space methods
+  (`mget`, `mset`, `getset`, `append`, `strlen`, `lpop`, `rpop`, `lindex`,
+  `lset`, `lrem`, `ltrim`, `keys`) are planned and currently raise
+  `NotImplementedError`.
 - Redis compatibility focuses on common command behavior, not complete Redis
   server behavior.
 

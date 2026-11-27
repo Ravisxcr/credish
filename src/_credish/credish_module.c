@@ -23,7 +23,12 @@ static void store_capsule_destructor(PyObject *capsule)
 {
     credish_store *store = PyCapsule_GetPointer(capsule, CAPSULE_NAME);
     if (store && store != (credish_store *)&g_closed_sentinel)
+    {
+        credish_mutex_lock(&store->lifecycle_lock);
+        store->closing = 1;
+        credish_mutex_unlock(&store->lifecycle_lock);
         store_close(store);
+    }
 }
 
 // Open / Close
@@ -69,13 +74,23 @@ static PyObject *py_close(PyObject *self, PyObject *args)
     if (!store)
         return NULL;
 
+    credish_mutex_lock(&store->lifecycle_lock);
+    if (store->closing)
+    {
+        credish_mutex_unlock(&store->lifecycle_lock);
+        PyErr_SetString(PyExc_ValueError, "I/O operation on closed CredishClient");
+        return NULL;
+    }
+    store->closing = 1;
+    credish_mutex_unlock(&store->lifecycle_lock);
+
+    /* Invalidate the capsule so subsequent callers or the destructor fail cleanly */
+    PyCapsule_SetDestructor(handle, NULL);
+    PyCapsule_SetPointer(handle, &g_closed_sentinel);
+
     Py_BEGIN_ALLOW_THREADS
         store_close(store);
     Py_END_ALLOW_THREADS
-
-        /* Invalidate the capsule so the destructor doesn't double-free */
-        PyCapsule_SetDestructor(handle, NULL);
-    PyCapsule_SetPointer(handle, &g_closed_sentinel);
 
     Py_RETURN_NONE;
 }
@@ -90,6 +105,11 @@ static PyObject *py_ping(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "O", &handle))
         return NULL;
 
+    credish_store *store = credish_acquire_store(handle);
+    if (!store)
+        return NULL;
+    credish_release_store(store);
+
     return PyUnicode_FromString("PONG");
 }
 
@@ -100,13 +120,16 @@ static PyObject *py_flushdb(PyObject *self, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "O", &handle))
         return NULL;
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
 
     credish_db *database = credish_get_db(handle, store);
     if (!database)
+    {
+        credish_release_store(store);
         return NULL;
+    }
 
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
@@ -115,6 +138,7 @@ static PyObject *py_flushdb(PyObject *self, PyObject *args)
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
+    credish_release_store(store);
     Py_RETURN_TRUE;
 }
 
@@ -127,7 +151,7 @@ static PyObject *py_dbsize(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "O|i", &handle, &db_id))
         return NULL;
 
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
 
@@ -135,9 +159,11 @@ static PyObject *py_dbsize(PyObject *self, PyObject *args)
         db_id = get_db_id(handle);
 
     credish_db *database = store_select_db(store, db_id);
-
     if (!database)
+    {
+        credish_release_store(store);
         return PyLong_FromLong(0);
+    }
 
     size_t key_count = 0;
     Py_BEGIN_ALLOW_THREADS
@@ -147,6 +173,7 @@ static PyObject *py_dbsize(PyObject *self, PyObject *args)
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
+    credish_release_store(store);
     return PyLong_FromSsize_t((Py_ssize_t)key_count);
 }
 
@@ -159,19 +186,17 @@ static PyObject *py_save(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "O", &handle))
         return NULL;
 
-    credish_store *store = credish_get_store(handle);
-
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
 
     Py_BEGIN_ALLOW_THREADS
     credish_rwlock_wrlock(&store->lock);
-
     is_rdb_saved = rdb_save(store);
-
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
+    credish_release_store(store);
     return is_rdb_saved == 0 ? Py_True : Py_False;
 }
 
@@ -183,12 +208,14 @@ static PyObject *py_bgsave(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "O", &handle))
         return NULL;
 
-    credish_store *store = credish_get_store(handle);
+    credish_store *store = credish_acquire_store(handle);
     if (!store)
         return NULL;
-    rdb_bgsave(store);
 
-    Py_RETURN_TRUE;
+    int bgsave_status = rdb_bgsave(store);
+    credish_release_store(store);
+
+    return bgsave_status == 0 ? Py_True : Py_False;
 }
 
 static PyObject *py_select(PyObject *self, PyObject *args)
@@ -199,6 +226,11 @@ static PyObject *py_select(PyObject *self, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "Oi", &handle, &db_id))
         return NULL;
+
+    credish_store *store = credish_acquire_store(handle);
+    if (!store)
+        return NULL;
+    credish_release_store(store);
 
     if (db_id < 0 || db_id >= CREDISH_DB_COUNT)
     {

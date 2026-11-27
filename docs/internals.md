@@ -73,19 +73,21 @@ Opening a store:
 1. Allocates and initializes a `credish_store`.
 2. Creates 16 logical databases.
 3. Initializes the global read/write lock.
-4. Loads persisted state: AOF replay for `aof`/`hybrid` mode, RDB load for
-   `rdb` mode.
+4. Loads persisted state: RDB load followed by AOF replay for `hybrid` mode,
+   AOF replay for `aof` mode, and RDB load for `rdb` mode.
 5. Opens the AOF file (buffered with a 1 MB write buffer) when append-only
    persistence is enabled.
 6. Starts the active expiry sweep thread.
 
 Closing a store:
 
-1. Stops the expiry sweep thread.
-2. Writes a final RDB snapshot for `rdb` or `hybrid` modes.
-3. Flushes and closes AOF, and frees the AOF write buffer.
-4. Frees all DB dictionaries and objects.
-5. Destroys the store lock.
+1. Marks the store as `closing` so new commands fail fast.
+2. Stops the expiry sweep thread.
+3. Waits for any in-flight operations and any detached `bgsave` thread to finish.
+4. Writes a final RDB snapshot for `rdb` or `hybrid` modes.
+5. Flushes and closes AOF, and frees the AOF write buffer.
+6. Frees all DB dictionaries and objects.
+7. Destroys the store locks.
 
 `bgsave` does not fork like Redis; `rdb_bgsave()` (`persistence/rdb.c`) takes
 the store's read lock and runs `rdb_save()` on a detached background thread
@@ -435,18 +437,19 @@ String `SET` commands append the encoding tag as a trailing `FMT <tag>`
 argument so replay can restore the value's Python-level type (see
 [String Encoding](#string-encoding)).
 
-On startup, AOF is parsed and replayed through `replay_cmd()`, a minimal
-dispatcher that only understands the mutating commands Credish actually
-appends (`SET`, `DEL`, `EXPIRE`, `PERSIST`, `SELECT`, `FLUSHDB`, `INCRBY`,
-`LPUSH`, `RPUSH`, `ZADD`, `ZREM`). `SELECT` records track which logical
-database subsequent commands in the file apply to.
+On startup, AOF is parsed and replayed through `replay_cmd()` (`SET`, `DEL`,
+`EXPIRE`, `PEXPIRE`, `PEXPIREAT`, `PERSIST`, `SELECT`, `FLUSHDB`, `INCRBY`,
+`LPUSH`, `RPUSH`, `HSET`, `HDEL`, `ZADD`, `ZREM`). If a trailing record is
+truncated or corrupt, `aof_load()` stops at the last complete record and
+truncates the corrupt tail. `SELECT` records track which logical database
+subsequent commands in the file apply to.
 
 The fsync behavior is controlled by `aof_fsync`:
 
 | Mode | Behavior |
 | --- | --- |
 | `always` | Flush after each appended command. |
-| `everysec` | Periodic flush via `aof_fsync_bg()`; the function exists but nothing currently calls it on a timer, so this mode presently behaves like `no`. |
+| `everysec` | Periodic flush roughly every second via `aof_fsync_bg()` from the sweep thread. |
 | `no` | Let the OS decide when to flush. |
 
 ## Threading
@@ -454,7 +457,9 @@ The fsync behavior is controlled by `aof_fsync`:
 The store uses a `credish_rwlock_t` — `pthread_rwlock_t` on Linux/macOS,
 `SRWLOCK` on Windows, both wrapped by `platform.h`:
 
-- Read operations can take the read lock.
+- Read operations take the read lock (`credish_rwlock_rdlock`) and read via
+  non-mutating lookup/iteration helpers, escalating to the write lock only if
+  lazy expiry detects an expired key that must be removed immediately.
 - Writes take the write lock.
 - The active expiry thread takes the write lock before deleting expired keys.
 - Background RDB save (`rdb_bgsave()`) takes the read lock while it serializes

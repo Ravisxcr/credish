@@ -102,6 +102,8 @@ zskiplist_node *zsl_insert(zskiplist *zsl_ptr, double score, sds member)
     }
 
     curr_zsl_header = zsl_node_create(level, score, member);
+    if (!curr_zsl_header)
+        return NULL;
     for (int i = 0; i < level; i++)
     {
         curr_zsl_header->level[i].forward = predecessors[i]->level[i].forward;

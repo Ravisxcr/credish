@@ -161,8 +161,11 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
     } else if (credish_strcasecmp(cmd, "INCRBY") == 0) {
         ARGC_MIN(3);
         long long int_val = 0;
+        int out_encoding = OBJ_ENCODING_RAW;
         credishObject *obj = db_lookup(database, argv[1], (int)argv_lens[1]);
         if (obj && obj->type == OBJ_STRING) {
+            if (obj->encoding == OBJ_ENCODING_INT)
+                out_encoding = OBJ_ENCODING_INT;
             int value_len;
             char *value_ptr = obj_string_ptr(obj, &value_len);
             char num_buf[64];
@@ -174,7 +177,7 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
         int_val += strtoll(argv[2], NULL, 10);
         char result_buf[24];
         int result_len = snprintf(result_buf, sizeof(result_buf), "%lld", int_val);
-        credishObject *new_obj = obj_create_string(result_buf, result_len);
+        credishObject *new_obj = obj_create_string_encoded(result_buf, result_len, out_encoding);
         if (new_obj) db_set(database, argv[1], (int)argv_lens[1], new_obj, store);
     } else if (credish_strcasecmp(cmd, "RPUSH") == 0) {
         ARGC_MIN(3);
@@ -240,6 +243,8 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
                 }
                 sds_free(member_sds);
             }
+            if (zset_ptr->zsl->length == 0)
+                db_del(database, argv[1], (int)argv_lens[1], store);
         }
     } else if (credish_strcasecmp(cmd, "HSET") == 0) {
         ARGC_MIN(4);
@@ -268,6 +273,8 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
                 if (field_sds) dict_delete(hash_dict, field_sds);
                 sds_free(field_sds);
             }
+            if (dict_size(hash_dict) == 0)
+                db_del(database, argv[1], (int)argv_lens[1], store);
         }
     }
 #undef ARGC_MIN
@@ -287,11 +294,19 @@ int aof_load(credish_store *store) {
         setvbuf(file, replay_buf, _IOFBF, AOF_REPLAY_BUFFER_SIZE);
 
     int db_id = 0;
+    long last_good_offset = 0;
+    int saw_corrupt_tail = 0;
     char line[1024];
     while (fgets(line, sizeof(line), file)) {
-        if (line[0] != '*') continue;
+        if (line[0] != '*') {
+            saw_corrupt_tail = 1;
+            break;
+        }
         int argc_parsed = atoi(line + 1);
-        if (argc_parsed <= 0) continue;
+        if (argc_parsed <= 0) {
+            saw_corrupt_tail = 1;
+            break;
+        }
 
         char **argv = calloc((size_t)argc_parsed, sizeof(char *));
         size_t *argv_lens = calloc((size_t)argc_parsed, sizeof(size_t));
@@ -311,6 +326,11 @@ int aof_load(credish_store *store) {
             if (argc_parsed >= 2 && credish_strcasecmp(argv[0], "SELECT") == 0)
                 db_id = atoi(argv[1]);
             replay_cmd(store, db_id, argc_parsed, argv, argv_lens);
+            long pos = ftell(file);
+            if (pos >= 0)
+                last_good_offset = pos;
+        } else {
+            saw_corrupt_tail = 1;
         }
         for (int arg_idx = 0; arg_idx < argc_parsed; arg_idx++) free(argv[arg_idx]);
         free(argv_lens);
@@ -319,6 +339,8 @@ int aof_load(credish_store *store) {
     }
     fclose(file);
     free(replay_buf);
+    if (saw_corrupt_tail && last_good_offset >= 0)
+        credish_truncate_file(aof_file_path, last_good_offset);
     return 0;
 }
 

@@ -65,6 +65,7 @@ credish_store *store_open(const credish_config *config) {
     credish_rwlock_init(&store->lock);
     credish_mutex_init(&store->aof_lock);
     credish_mutex_init(&store->sweep_lock);
+    credish_mutex_init(&store->lifecycle_lock);
 
     /* Load persisted data: hybrid loads RDB base snapshot first, then AOF deltas */
     if (config->persist_mode == PERSIST_HYBRID) {
@@ -90,8 +91,21 @@ credish_store *store_open(const credish_config *config) {
 
 
 void store_close(credish_store *store) {
+    credish_mutex_lock(&store->lifecycle_lock);
+    store->closing = 1;
+    credish_mutex_unlock(&store->lifecycle_lock);
 
     expire_sweep_stop(store);
+
+    /* Wait for any in-flight commands or detached bgsave to finish */
+    while (1) {
+        credish_mutex_lock(&store->lifecycle_lock);
+        int busy = (store->active_ops > 0 || store->bgsave_active);
+        credish_mutex_unlock(&store->lifecycle_lock);
+        if (!busy)
+            break;
+        credish_sleep_ms(5);
+    }
 
     /* Final RDB save */
     if (store->config.persist_mode == PERSIST_RDB || store->config.persist_mode == PERSIST_HYBRID)
@@ -115,6 +129,7 @@ void store_close(credish_store *store) {
     credish_rwlock_destroy(&store->lock);
     credish_mutex_destroy(&store->aof_lock);
     credish_mutex_destroy(&store->sweep_lock);
+    credish_mutex_destroy(&store->lifecycle_lock);
 
     free(store);
 }
@@ -164,6 +179,19 @@ credishObject *db_lookup(credish_db *database, const char *key, int key_len) {
         dict_delete(database->expires, key_sds);
     sds_free(key_sds);
     return stored_obj;
+}
+
+credishObject *db_lookup_ro(const credish_db *database, const char *key, int key_len, int *expired_out) {
+    if (expired_out) *expired_out = 0;
+    if (db_is_expired((credish_db *)database, key, key_len)) {
+        if (expired_out) *expired_out = 1;
+        return NULL;
+    }
+    sds key_sds = sds_newlen(key, (size_t)key_len);
+    if (!key_sds) return NULL;
+    dict_entry *entry = dict_find_ro(database->keys, key_sds);
+    sds_free(key_sds);
+    return entry ? (credishObject *)entry->v.val : NULL;
 }
 
 /* Same as db_lookup but signals "for write" intent (no semantic diff now) */

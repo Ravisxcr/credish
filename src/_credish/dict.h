@@ -62,9 +62,11 @@ int dict_replace(dict *dictionary, void *key, void *val);
 dict_entry *dict_find(dict *dictionary, const void *key);
 dict_entry *dict_find_ro(const dict *dictionary, const void *key);
 void *dict_fetch_value(dict *dictionary, const void *key);
+void *dict_fetch_value_ro(const dict *dictionary, const void *key);
 int dict_delete(dict *dictionary, const void *key);
 size_t dict_size(const dict *dictionary);
 
+void dict_iter_init_ro(dict_iterator *iter, const dict *dictionary);
 dict_iterator *dict_iter_new(dict *dictionary);
 dict_entry *dict_iter_next(dict_iterator *it);
 void dict_iter_free(dict_iterator *it);

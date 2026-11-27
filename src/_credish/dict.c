@@ -224,6 +224,12 @@ void *dict_fetch_value(dict *dictionary, const void *key)
     return entry ? entry->v.val : NULL;
 }
 
+void *dict_fetch_value_ro(const dict *dictionary, const void *key)
+{
+    dict_entry *entry = dict_find_ro(dictionary, key);
+    return entry ? entry->v.val : NULL;
+}
+
 int dict_add(dict *dictionary, void *key, void *val)
 {
     dict_maybe_expand(dictionary);
@@ -298,6 +304,15 @@ int dict_delete(dict *dictionary, const void *key)
 /* ------------------------------------------------------------------ */
 /* Iterator                                                            */
 /* ------------------------------------------------------------------ */
+
+void dict_iter_init_ro(dict_iterator *iter, const dict *dictionary)
+{
+    iter->dictionary = (dict *)dictionary;
+    iter->table = 0;
+    iter->idx = -1;
+    iter->entry = NULL;
+    iter->next_entry = NULL;
+}
 
 dict_iterator *dict_iter_new(dict *dictionary)
 {

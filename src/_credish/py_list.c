@@ -18,25 +18,34 @@ static PyObject *py_list_push(PyObject *args, int push_head) {
 
     if (!PyArg_ParseTuple(args, "OOO", &handle, &key_obj, &vals_list)) return NULL;
 
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
 
     char *key;
     int key_len;
 
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     credish_db *database = credish_get_db(handle, store);
-    if (!database) return NULL;
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     if (!PyList_Check(vals_list)) {
+        credish_release_store(store);
         PyErr_SetString(PyExc_TypeError, "expected list");
         return NULL;
     }
 
     Py_ssize_t item_count = PyList_GET_SIZE(vals_list);
     sds *items = item_count > 0 ? calloc((size_t)item_count, sizeof(sds)) : NULL;
-    if (item_count > 0 && !items)
+    if (item_count > 0 && !items) {
+        credish_release_store(store);
         return PyErr_NoMemory();
+    }
 
     for (Py_ssize_t idx = 0; idx < item_count; idx++) {
         items[idx] = pyobj_to_sds(PyList_GET_ITEM(vals_list, idx));
@@ -44,12 +53,14 @@ static PyObject *py_list_push(PyObject *args, int push_head) {
             for (Py_ssize_t prev_idx = 0; prev_idx < idx; prev_idx++)
                 sds_free(items[prev_idx]);
             free(items);
+            credish_release_store(store);
             return NULL;
         }
     }
 
-    const char **aof_argv = (item_count > 0 && store->aof_file) ? malloc((size_t)(1 + item_count) * sizeof(char *)) : NULL;
-    size_t *aof_lens = (item_count > 0 && store->aof_file) ? malloc((size_t)(1 + item_count) * sizeof(size_t)) : NULL;
+    int aof_enabled = (store->config.persist_mode == PERSIST_AOF || store->config.persist_mode == PERSIST_HYBRID);
+    const char **aof_argv = (item_count > 0 && aof_enabled) ? malloc((size_t)(1 + item_count) * sizeof(char *)) : NULL;
+    size_t *aof_lens = (item_count > 0 && aof_enabled) ? malloc((size_t)(1 + item_count) * sizeof(size_t)) : NULL;
     if (aof_argv && aof_lens) {
         aof_argv[0] = key;
         aof_lens[0] = (size_t)key_len;
@@ -93,6 +104,7 @@ static PyObject *py_list_push(PyObject *args, int push_head) {
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
+    credish_release_store(store);
     free(aof_argv);
     free(aof_lens);
 
@@ -130,14 +142,20 @@ PyObject *py_lrange(PyObject *self, PyObject *args) {
 
     if (!PyArg_ParseTuple(args, "OOii", &handle, &key_obj, &start_idx, &stop_idx)) return NULL;
 
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
 
     char *key;
     int key_len;
 
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
     credish_db *database = credish_get_db(handle, store);
-    if (!database) return NULL;
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     int is_wrong_type = 0;
     int is_oom = 0;
@@ -145,9 +163,16 @@ PyObject *py_lrange(PyObject *self, PyObject *args) {
     Py_ssize_t elem_count = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-
-    credishObject *list_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *list_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        list_obj = db_lookup(database, key, key_len);
+    }
     if (list_obj) {
         if (list_obj->type != OBJ_LIST) {
             is_wrong_type = 1;
@@ -176,8 +201,13 @@ PyObject *py_lrange(PyObject *self, PyObject *args) {
         }
     }
 
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+
+    credish_release_store(store);
 
     if (is_wrong_type || is_oom) {
         for (Py_ssize_t idx = 0; idx < elem_count; idx++) sds_free(elems[idx]);
@@ -217,22 +247,35 @@ PyObject *py_llen(PyObject *self, PyObject *args) {
 
     if (!PyArg_ParseTuple(args, "OO", &handle, &key_obj)) return NULL;
 
-    credish_store *store = credish_get_store(handle); if (!store) return NULL;
+    credish_store *store = credish_acquire_store(handle); if (!store) return NULL;
 
     char *key;
     int key_len;
 
-    if (!decode_key(key_obj, &key, &key_len)) return NULL;
+    if (!decode_key(key_obj, &key, &key_len)) {
+        credish_release_store(store);
+        return NULL;
+    }
     credish_db *database = credish_get_db(handle, store);
-    if (!database) return NULL;
+    if (!database) {
+        credish_release_store(store);
+        return NULL;
+    }
 
     size_t list_len = 0;
     int is_wrong_type = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    credish_rwlock_wrlock(&store->lock);
-
-    credishObject *list_obj = db_lookup(database, key, key_len);
+    credish_rwlock_rdlock(&store->lock);
+    int holding_wr = 0;
+    int expired = 0;
+    credishObject *list_obj = db_lookup_ro(database, key, key_len, &expired);
+    if (expired) {
+        credish_rwlock_rdunlock(&store->lock);
+        credish_rwlock_wrlock(&store->lock);
+        holding_wr = 1;
+        list_obj = db_lookup(database, key, key_len);
+    }
     if (list_obj) {
         if (list_obj->type != OBJ_LIST)
             is_wrong_type = 1;
@@ -240,8 +283,13 @@ PyObject *py_llen(PyObject *self, PyObject *args) {
             list_len = ((adlist *)list_obj->ptr)->len;
     }
 
-    credish_rwlock_wrunlock(&store->lock);
+    if (holding_wr)
+        credish_rwlock_wrunlock(&store->lock);
+    else
+        credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
+
+    credish_release_store(store);
 
     if (is_wrong_type) {
         PyErr_SetString(PyExc_TypeError, "WRONGTYPE");
