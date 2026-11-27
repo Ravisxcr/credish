@@ -33,7 +33,10 @@ PyObject *py_delete(PyObject *self, PyObject *args) {
         char *key;
         int keylen;
 
-        if (!decode_key(ko, &key, &keylen)) continue;
+        if (!decode_key(ko, &key, &keylen)) {
+            credish_rwlock_wrunlock(&store->lock);
+            return NULL;
+        }
         deleted += db_del(db, key, keylen, store);
     }
 
@@ -68,7 +71,10 @@ PyObject *py_exists(PyObject *self, PyObject *args) {
         char *key; 
         int keylen;
 
-        if (!decode_key(ko, &key, &keylen)) continue;
+        if (!decode_key(ko, &key, &keylen)) {
+            credish_rwlock_wrunlock(&store->lock);
+            return NULL;
+        }
         if (db_lookup(db, key, keylen)) count++;
     }
 
@@ -96,7 +102,12 @@ PyObject *py_expire(PyObject *self, PyObject *args) {
 
     credish_db *db = credish_get_db(handle, store);
     int found = db_lookup(db, key, keylen) != NULL;
-    if (found) db_set_expire(db, key, keylen, now_ms_mod() + (int64_t)seconds * 1000LL);
+    if (found) {
+        if (seconds <= 0)
+            db_del(db, key, keylen, store);
+        else
+            db_set_expire(db, key, keylen, now_ms_mod() + (int64_t)seconds * 1000LL);
+    }
 
     credish_rwlock_wrunlock(&store->lock);
 
@@ -122,7 +133,12 @@ PyObject *py_pexpire(PyObject *self, PyObject *args) {
 
     credish_db *db = credish_get_db(handle, store);
     int found = db_lookup(db, key, keylen) != NULL;
-    if (found) db_set_expire(db, key, keylen, now_ms_mod() + (int64_t)ms);
+    if (found) {
+        if (ms <= 0)
+            db_del(db, key, keylen, store);
+        else
+            db_set_expire(db, key, keylen, now_ms_mod() + (int64_t)ms);
+    }
 
     credish_rwlock_wrunlock(&store->lock);
 
@@ -146,8 +162,11 @@ PyObject *py_persist(PyObject *self, PyObject *args) {
     credish_rwlock_wrlock(&store->lock);
 
     credish_db *db = credish_get_db(handle, store);
-    int64_t dl = db_get_expire(db, key, keylen);
-    if (dl >= 0) db_remove_expire(db, key, keylen);
+    int64_t dl = -1;
+    if (db_lookup(db, key, keylen) != NULL) {
+        dl = db_get_expire(db, key, keylen);
+        if (dl >= 0) db_remove_expire(db, key, keylen);
+    }
 
     credish_rwlock_wrunlock(&store->lock);
 
@@ -178,7 +197,17 @@ PyObject *py_ttl(PyObject *self, PyObject *args) {
         result = -2; 
     } else {
         int64_t dl = db_get_expire(db, key, keylen);
-        result = dl < 0 ? -1 : (dl - now_ms_mod()) / 1000LL;
+        if (dl < 0) {
+            result = -1;
+        } else {
+            int64_t rem = dl - now_ms_mod();
+            if (rem <= 0) {
+                db_del(db, key, keylen, store);
+                result = -2;
+            } else {
+                result = rem / 1000LL;
+            }
+        }
     }
 
     credish_rwlock_wrunlock(&store->lock);
@@ -210,7 +239,17 @@ PyObject *py_pttl(PyObject *self, PyObject *args) {
         result = -2; 
     } else {
         int64_t dl = db_get_expire(db, key, keylen);
-        result = dl < 0 ? -1 : dl - now_ms_mod();
+        if (dl < 0) {
+            result = -1;
+        } else {
+            int64_t rem = dl - now_ms_mod();
+            if (rem <= 0) {
+                db_del(db, key, keylen, store);
+                result = -2;
+            } else {
+                result = rem;
+            }
+        }
     }
 
     credish_rwlock_wrunlock(&store->lock);

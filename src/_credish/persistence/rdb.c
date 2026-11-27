@@ -223,19 +223,33 @@ int rdb_save(credish_store *store) {
         credish_db *db = &store->dbs[i];
         if (dict_size(db->keys) == 0) continue;
 
+        uint32_t live_count = 0;
+        dict_iterator *count_it = dict_iter_new(db->keys);
+        if (!count_it) goto fail;
+        dict_entry *ce;
+        while ((ce = dict_iter_next(count_it))) {
+            sds key = (sds)ce->key;
+            if (!db_is_expired(db, key, (int)SDS_LEN(key)))
+                live_count++;
+        }
+        dict_iter_free(count_it);
+        if (live_count == 0) continue;
+
         if (w_u8(f, SECTION_DB) != 0 ||
             w_u32(f, (uint32_t)i) != 0 ||
-            w_u32(f, (uint32_t)dict_size(db->keys)) != 0)
+            w_u32(f, live_count) != 0)
             goto fail;
 
         dict_iterator *it = dict_iter_new(db->keys);
         if (!it) goto fail;
         dict_entry    *e;
         while ((e = dict_iter_next(it))) {
+            sds key = (sds)e->key;
+            if (db_is_expired(db, key, (int)SDS_LEN(key))) continue;
+
             credishObject *o = (credishObject *)e->v.val;
             if (w_u8(f, (uint8_t)o->type) != 0) { dict_iter_free(it); goto fail; }
 
-            sds key = (sds)e->key;
             if (w_sds(f, key) != 0) { dict_iter_free(it); goto fail; }
 
             /* Expiry */
@@ -400,8 +414,12 @@ int rdb_load(credish_store *store) {
             }
 
             if (o) {
-                dict_replace(db->keys, key, o);
-                if (dl >= 0) db_set_expire(db, key, (int)SDS_LEN(key), dl);
+                if (dl >= 0 && credish_now_ms() >= dl) {
+                    obj_free(o);
+                } else {
+                    dict_replace(db->keys, key, o);
+                    if (dl >= 0) db_set_expire(db, key, (int)SDS_LEN(key), dl);
+                }
             }
             sds_free(key);
         }

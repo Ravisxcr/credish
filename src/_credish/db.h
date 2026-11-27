@@ -51,6 +51,8 @@ void           db_set_expire(credish_db *db, const char *key, int keylen,
 int64_t        db_get_expire(credish_db *db, const char *key, int keylen);
 void           db_remove_expire(credish_db *db, const char *key, int keylen);
 int            db_is_expired(credish_db *db, const char *key, int keylen);
+void           db_flush(credish_db *db);
+void           db_purge_expired(credish_db *db);
 
 /* AOF helpers (internal) */
 void aof_append_len(credish_store *store, const char *cmd, int argc,

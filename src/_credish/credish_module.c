@@ -104,16 +104,13 @@ static PyObject *py_flushdb(PyObject *self, PyObject *args)
     if (!store)
         return NULL;
 
+    credish_db *database = credish_get_db(handle, store);
+    if (!database)
+        return NULL;
+
     Py_BEGIN_ALLOW_THREADS
-        credish_rwlock_wrlock(&store->lock);
-
-    for (int i = 0; i < CREDISH_DB_COUNT; i++)
-    {
-        dict_free(store->dbs[i].keys);
-        dict_free(store->dbs[i].expires);
-        /* dict_create requires dict_type — re-init deferred; just wipe used */
-    }
-
+    credish_rwlock_wrlock(&store->lock);
+    db_flush(database);
     credish_rwlock_wrunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
@@ -141,9 +138,10 @@ static PyObject *py_dbsize(PyObject *self, PyObject *args)
     if (!database)
         return PyLong_FromLong(0);
 
-    credish_rwlock_rdlock(&store->lock);
+    credish_rwlock_wrlock(&store->lock);
+    db_purge_expired(database);
     size_t size = dict_size(database->keys);
-    credish_rwlock_rdunlock(&store->lock);
+    credish_rwlock_wrunlock(&store->lock);
 
     return PyLong_FromSsize_t((Py_ssize_t)size);
 }
@@ -170,7 +168,7 @@ static PyObject *py_save(PyObject *self, PyObject *args)
     credish_rwlock_rdunlock(&store->lock);
     Py_END_ALLOW_THREADS
 
-    return rc == 0 ? Py_True : Py_False;
+    return is_rdb_saved == 0 ? Py_True : Py_False;
 }
 
 static PyObject *py_bgsave(PyObject *self, PyObject *args)

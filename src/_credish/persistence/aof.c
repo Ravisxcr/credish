@@ -90,6 +90,7 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
         }
         credishObject *o = obj_create_string_encoded(argv[2], (int)argv_lens[2], encoding);
         db_set(db, argv[1], (int)argv_lens[1], o, store);
+        db_remove_expire(db, argv[1], (int)argv_lens[1]);
         /* optional EX/PX */
         for (int i = 3; i + 1 < argc; i++) {
             if (credish_strcasecmp(argv[i], "EX") == 0) {
@@ -110,18 +111,19 @@ static void replay_cmd(credish_store *store, int db_id, int argc, char **argv, s
     } else if (credish_strcasecmp(cmd, "EXPIRE") == 0) {
         ARGC_MIN(3);
         int64_t sec = atoll(argv[2]);
-        int64_t dl = credish_now_ms() + sec * 1000LL;
-        db_set_expire(db, argv[1], (int)argv_lens[1], dl);
+        if (sec <= 0) {
+            db_del(db, argv[1], (int)argv_lens[1], store);
+        } else {
+            int64_t dl = credish_now_ms() + sec * 1000LL;
+            db_set_expire(db, argv[1], (int)argv_lens[1], dl);
+        }
     } else if (credish_strcasecmp(cmd, "PERSIST") == 0) {
         ARGC_MIN(2);
         db_remove_expire(db, argv[1], (int)argv_lens[1]);
     } else if (credish_strcasecmp(cmd, "SELECT") == 0) {
         /* no-op during replay: db index tracked in AOF header per-command */
     } else if (credish_strcasecmp(cmd, "FLUSHDB") == 0) {
-        /* wipe the current db */
-        dict_free(db->keys);
-        dict_free(db->expires);
-        /* re-create empty dicts (reuse same dict_type from db.c via store_open path) */
+        db_flush(db);
     } else if (credish_strcasecmp(cmd, "INCRBY") == 0) {
         ARGC_MIN(3);
         long long val = 0;

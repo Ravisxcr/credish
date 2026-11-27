@@ -123,18 +123,21 @@ static int64_t now_ms(void) {
 
 
 int db_is_expired(credish_db *db, const char *key, int keylen) {
+    if (dict_size(db->expires) == 0) return 0;
     sds tmp = sds_newlen(key, (size_t)keylen);
+    if (!tmp) return 0;
     dict_entry *e = dict_find(db->expires, tmp);
     sds_free(tmp);
     if (!e) return 0;
     int64_t deadline = *(int64_t *)e->v.val;
-    return now_ms() > deadline;
+    return now_ms() >= deadline;
 }
 
 /* Lazy expiry: delete if past deadline; returns 1 if expired */
 static int lazy_expire(credish_db *db, const char *key, int keylen) {
     if (!db_is_expired(db, key, keylen)) return 0;
     sds tmp = sds_newlen(key, (size_t)keylen);
+    if (!tmp) return 1;
     dict_delete(db->keys, tmp);
     dict_delete(db->expires, tmp);
     sds_free(tmp);
@@ -144,7 +147,10 @@ static int lazy_expire(credish_db *db, const char *key, int keylen) {
 credishObject *db_lookup(credish_db *db, const char *key, int keylen) {
     if (lazy_expire(db, key, keylen)) return NULL;
     sds tmp = sds_newlen(key, (size_t)keylen);
+    if (!tmp) return NULL;
     credishObject *o = dict_fetch_value(db->keys, tmp);
+    if (!o && dict_size(db->expires) > 0)
+        dict_delete(db->expires, tmp);
     sds_free(tmp);
     return o;
 }
@@ -186,9 +192,48 @@ int64_t db_get_expire(credish_db *db, const char *key, int keylen) {
 }
 
 void db_remove_expire(credish_db *db, const char *key, int keylen) {
+    if (dict_size(db->expires) == 0) return;
     sds tmp = sds_newlen(key, (size_t)keylen);
+    if (!tmp) return;
     dict_delete(db->expires, tmp);
     sds_free(tmp);
+}
+
+void db_flush(credish_db *db) {
+    if (!db) return;
+    dict_free(db->keys);
+    dict_free(db->expires);
+    db->keys = dict_create(&keyspace_type);
+    db->expires = dict_create(&expires_type);
+}
+
+void db_purge_expired(credish_db *db) {
+    if (!db || dict_size(db->expires) == 0) return;
+    size_t cap = dict_size(db->expires);
+    sds *to_del = malloc(cap * sizeof(sds));
+    if (!to_del) return;
+
+    int64_t now = now_ms();
+    size_t count = 0;
+    dict_iterator *it = dict_iter_new(db->expires);
+    if (it) {
+        dict_entry *e;
+        while ((e = dict_iter_next(it)) != NULL) {
+            int64_t dl = *(int64_t *)e->v.val;
+            if (now >= dl) {
+                sds dup = sds_dup((sds)e->key);
+                if (dup) to_del[count++] = dup;
+            }
+        }
+        dict_iter_free(it);
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        dict_delete(db->keys, to_del[i]);
+        dict_delete(db->expires, to_del[i]);
+        sds_free(to_del[i]);
+    }
+    free(to_del);
 }
 
 /* ------------------------------------------------------------------ */

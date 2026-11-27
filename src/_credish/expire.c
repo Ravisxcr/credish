@@ -20,8 +20,11 @@ static int sweep_db_sample(credish_db *db, unsigned int *seed) {
     size_t total = dict_size(db->expires);
     if (total == 0) return 0;
 
-    size_t offset = (size_t)(credish_rand_r(seed) % (unsigned int)total);
+    size_t offset = (total > SWEEP_SAMPLE_SIZE)
+        ? (size_t)(credish_rand_r(seed) % (unsigned int)(total - SWEEP_SAMPLE_SIZE + 1))
+        : 0;
     dict_iterator *it = dict_iter_new(db->expires);
+    if (!it) return 0;
     dict_entry    *e;
 
     sds to_del[SWEEP_SAMPLE_SIZE];
@@ -33,11 +36,15 @@ static int sweep_db_sample(credish_db *db, unsigned int *seed) {
            depend on dictionary iteration order for cleanup. */
     }
 
+    int64_t now = sweep_now_ms();
     while ((e = dict_iter_next(it)) != NULL && sampled < SWEEP_SAMPLE_SIZE) {
         sampled++;
         int64_t dl = *(int64_t *)e->v.val;
-        if (sweep_now_ms() > dl)
-            to_del[expired++] = sds_dup((sds)e->key);
+        if (now >= dl) {
+            sds dup = sds_dup((sds)e->key);
+            if (dup)
+                to_del[expired++] = dup;
+        }
     }
     dict_iter_free(it);
 

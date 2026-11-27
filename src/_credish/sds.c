@@ -116,8 +116,8 @@ sds sds_catlen(sds dst_sds, const char *src_bytes, size_t append_len)
     memcpy(target_sds + curr_len, src_bytes, append_len);
 
     size_t total_len = curr_len + append_len;
-    SDS_HDR(dst_sds)->len = (uint32_t)(total_len);
-    dst_sds[total_len] = '\0';
+    SDS_HDR(target_sds)->len = (uint32_t)(total_len);
+    target_sds[total_len] = '\0';
 
     return target_sds;
 }

@@ -150,10 +150,12 @@ PyObject *py_set(PyObject *self, PyObject *args, PyObject *kwargs)
         !(xx && !db_lookup(database, key, keylen)))
     {
         db_set(database, key, keylen, value_obj, store);
-        if (ex > 0)
+        if (ex >= 0)
             db_set_expire(database, key, keylen, now_ms_mod() + (int64_t)ex * 1000LL);
-        if (px > 0)
+        else if (px >= 0)
             db_set_expire(database, key, keylen, now_ms_mod() + (int64_t)px);
+        else
+            db_remove_expire(database, key, keylen);
         did_set = 1;
     }
 
